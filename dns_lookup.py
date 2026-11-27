@@ -502,21 +502,28 @@ PROVIDER_DKIM_HINTS = [
 ]
 
 
-def dkim_provider_hints(domain, resolver):
-    """Inspect MX targets + SPF record; return (provider_names, selectors)."""
+def dkim_provider_hints(domain, resolver, spf_txt=None):
+    """Inspect MX targets + SPF record; return (provider_names, selectors).
+
+    spf_txt lets a caller that already fetched the SPF record hand it over
+    instead of paying for the same TXT lookup twice.
+    """
     haystack = []
     try:
         for r in resolver.resolve(domain, "MX"):
             haystack.append(str(r.exchange).lower())
     except Exception:
         pass
-    try:
-        for r in resolver.resolve(domain, "TXT"):
-            txt = decode_txt(r)
-            if txt.startswith("v=spf1"):
-                haystack.append(txt.lower())
-    except Exception:
-        pass
+    if spf_txt:
+        haystack.append(spf_txt.lower())
+    else:
+        try:
+            for r in resolver.resolve(domain, "TXT"):
+                txt = decode_txt(r)
+                if txt.startswith("v=spf1"):
+                    haystack.append(txt.lower())
+        except Exception:
+            pass
 
     blob = " ".join(haystack)
     providers, selectors = [], []
@@ -640,7 +647,7 @@ def dkim_namespace_state(domain, resolver):
         return "unknown"
 
 
-def check_dkim(domain, resolver, extra_selectors=None, quick=False):
+def check_dkim(domain, resolver, extra_selectors=None, quick=False, spf_txt=None):
     """Probe DKIM selectors in parallel.
 
     Selector priority: user-supplied > provider-derived (from MX/SPF) > common
@@ -657,7 +664,7 @@ def check_dkim(domain, resolver, extra_selectors=None, quick=False):
         selector at all, else None. Selectors that only echo the wildcard are
         left out of found: they are the wildcard, not keys of their own.
     """
-    providers, provider_sels = dkim_provider_hints(domain, resolver)
+    providers, provider_sels = dkim_provider_hints(domain, resolver, spf_txt)
 
     selectors = []
     for group in ((extra_selectors or []), provider_sels, COMMON_DKIM_SELECTORS,
@@ -774,7 +781,8 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
     # DKIM
     extra = [dkim_selector] if dkim_selector else None
     dkim_found, probed, providers, dkim_errors, dkim_wild = check_dkim(
-        domain, resolver, extra_selectors=extra)
+        domain, resolver, extra_selectors=extra,
+        spf_txt=spf_records[0] if len(spf_records) == 1 else None)
     print(f"\n  {C.BOLD}DKIM  ({len(probed)} selectors probed){C.RESET}")
     if providers:
         print(f"  {C.DIM}  Provider hints (MX/SPF): {', '.join(providers)}{C.RESET}")
@@ -1087,10 +1095,12 @@ def do_ssl_check(domain, timeout=8):
 
 # ── RBL / blacklist check ─────────────────────────────────────────────────────
 
-def rbl_check_one(ip_rev, rbl):
+def rbl_check_one(ip_rev, rbl, resolver=None):
     query = f"{ip_rev}.{rbl}"
     try:
-        answers = [str(r) for r in dns.resolver.resolve(query, "A")]
+        # Blacklists answer differently depending on who asks, so use the
+        # resolver the user chose rather than whatever the system is set to.
+        answers = [str(r) for r in (resolver or dns.resolver).resolve(query, "A")]
         # Real listings are encoded in 127.0.0.x. Codes like 127.255.255.254
         # mean the query was blocked/rate-limited (e.g. Spamhaus refusing a
         # public resolver) — that's an error, not a listing.
@@ -1101,6 +1111,20 @@ def rbl_check_one(ip_rev, rbl):
         return rbl, False, None
     except Exception as e:
         return rbl, None, str(e)
+
+
+def rbl_verdict(results):
+    """Turn rbl_check_one results into one word for the summary column.
+
+    A list that refused the query answered nothing, so it must not read as
+    clean: "partial" when some refused, "?" when every one did.
+    """
+    errs = [e for _, _, e in results if e]
+    if any(hit for _, hit, _ in results):
+        return "LISTED"
+    if len(errs) == len(results):
+        return "?"
+    return "partial" if errs else "clean"
 
 
 def do_rbl_check(domain, resolver):
@@ -1119,7 +1143,8 @@ def do_rbl_check(domain, resolver):
         listed_on = []
         errors    = []
         with ThreadPoolExecutor(max_workers=20) as ex:
-            futures = {ex.submit(rbl_check_one, rev, rbl): rbl for rbl in RBL_LISTS}
+            futures = {ex.submit(rbl_check_one, rev, rbl, resolver): rbl
+                       for rbl in RBL_LISTS}
             for fut in as_completed(futures):
                 rbl, listed, err = fut.result()
                 if listed:
@@ -1127,15 +1152,21 @@ def do_rbl_check(domain, resolver):
                 elif err:
                     errors.append((rbl, err))
 
-        if not listed_on:
-            print(f"  {ok(f'Clean on all {len(RBL_LISTS)} checked blacklists')}")
-        else:
+        # A list that refused the query was not checked, so it is neither
+        # clean nor listed. Count only the ones that answered.
+        checked = len(RBL_LISTS) - len(errors)
+        if listed_on:
             for rbl in sorted(listed_on):
                 print(f"  {fail(f'LISTED on {rbl}')}")
-            print(f"  {C.DIM}  {len(RBL_LISTS) - len(listed_on)} lists clean{C.RESET}")
+            print(f"  {C.DIM}  {checked - len(listed_on)} of {checked} answering lists clean{C.RESET}")
+        elif checked:
+            print(f"  {ok(f'Clean on all {checked} blacklists that answered')}")
+        else:
+            print(f"  {warn('Not one blacklist could be checked')}")
 
         if errors:
-            print(f"  {C.DIM}  {len(errors)} lists could not be checked (timeout/error){C.RESET}")
+            print(f"  {C.DIM}  {len(errors)} of {len(RBL_LISTS)} lists could not be checked"
+                  f" (timeout/error){C.RESET}")
 
 
 # ── CDN / hosting detection ───────────────────────────────────────────────────
@@ -1240,13 +1271,10 @@ def probe_subdomain(sub, domain, timeout):
     return sub, fqdn, None, []
 
 
-def do_subdomain_check(domain, timeout=5.0, extra=None):
+def do_subdomain_check(domain, timeout=5.0):
     print_section_header("SUBDOMAIN PROBE", C.MAGENTA)
 
     subs = list(COMMON_SUBDOMAINS)
-    if extra:
-        subs = list(extra) + [s for s in subs if s not in extra]
-
     found = []
     with ThreadPoolExecutor(max_workers=30) as ex:
         futures = {ex.submit(probe_subdomain, sub, domain, timeout): sub for sub in subs}
@@ -1411,7 +1439,23 @@ def do_propagation(domain, types, timeout=5.0):
 
 # ── Email header analyser ─────────────────────────────────────────────────────
 
-def do_mail_headers(raw_headers=None):
+def unfold_headers(raw):
+    """Join folded header lines into one line each.
+
+    A header can span several lines; every line after the first starts with a
+    space or tab. Hosts and IPs often sit on those continuation lines, so
+    parsing line by line misses them.
+    """
+    lines = []
+    for line in raw.splitlines():
+        if line[:1] in (" ", "\t") and lines:
+            lines[-1] += " " + line.strip()
+        else:
+            lines.append(line)
+    return lines
+
+
+def do_mail_headers(raw_headers=None, resolver=None):
     """Parse raw email headers from stdin or a file and analyse the auth results."""
     print_section_header("EMAIL HEADER ANALYSIS", C.MAGENTA)
 
@@ -1427,22 +1471,11 @@ def do_mail_headers(raw_headers=None):
         print(f"  {fail('No headers provided')}")
         return
 
-    lines = raw_headers.splitlines()
+    lines = unfold_headers(raw_headers)
 
     # ── Authentication-Results ──
-    auth_blocks = []
-    current = []
-    for line in lines:
-        if re.match(r"^Authentication-Results:", line, re.IGNORECASE):
-            if current: auth_blocks.append(" ".join(current))
-            current = [line]
-        elif current and (line.startswith(" ") or line.startswith("	")):
-            current.append(line.strip())
-        elif current:
-            auth_blocks.append(" ".join(current))
-            current = []
-    if current:
-        auth_blocks.append(" ".join(current))
+    auth_blocks = [l for l in lines
+                   if re.match(r"^Authentication-Results:", l, re.IGNORECASE)]
 
     if auth_blocks:
         print(f"\n  {C.BOLD}Authentication-Results{C.RESET}")
@@ -1512,12 +1545,15 @@ def do_mail_headers(raw_headers=None):
         rev = reverse_ip(orig_ip)
         # Quick RBL check on originating IP
         quick_rbls = ["zen.spamhaus.org", "bl.spamcop.net", "b.barracudacentral.org"]
-        listed = [rbl for rbl in quick_rbls if rbl_check_one(rev, rbl)[1]]
+        results = [rbl_check_one(rev, rbl, resolver) for rbl in quick_rbls]
+        listed = [rbl for rbl, hit, _ in results if hit]
         if listed:
             for rbl in listed:
                 print(f"  {fail(f'Originating IP listed on {rbl}')}")
+        elif all(err for _, _, err in results):
+            print(f"  {warn('Originating IP could not be checked on any blacklist')}")
         else:
-            print(f"  {ok(f'Originating IP clean on quick RBL check')}")
+            print(f"  {ok('Originating IP clean on quick RBL check')}")
 
 
 # ── Bulk summary table ────────────────────────────────────────────────────────
@@ -1578,7 +1614,8 @@ def print_summary_table(summary_rows):
                        else C.YELLOW if dmarc == "quarantine" else C.GREEN)
         dkim_color  = (C.YELLOW if dkim in ("?", "—", "unguessed")
                        else C.RED if dkim in ("revoked", "cname-err") else C.GREEN)
-        rbl_color   = C.GREEN if rbl == "clean" else C.RED
+        rbl_color   = (C.GREEN if rbl == "clean"
+                       else C.YELLOW if rbl in ("partial", "?", "—") else C.RED)
 
         line = (
             f"  {C.WHITE}{domain:<{col_domain}}{C.RESET}"
@@ -1661,8 +1698,8 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
     if a_ip and a_ip != "—":
         rev = reverse_ip(a_ip)
         # quick subset for summary
-        listed = any(rbl_check_one(rev, rbl)[1] for rbl in RBL_LISTS[:6])
-        row["rbl"] = "LISTED" if listed else "clean"
+        row["rbl"] = rbl_verdict(
+            [rbl_check_one(rev, rbl, resolver) for rbl in RBL_LISTS[:6]])
     else:
         row["rbl"] = "—"
 
@@ -1681,7 +1718,7 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
 
 # ── DNSSEC validation ─────────────────────────────────────────────────────────
 
-def do_dnssec(domain, resolver):
+def do_dnssec(domain, resolver, ad_server=None):
     print_section_header("DNSSEC VALIDATION", C.MAGENTA)
     try:
         import dns.dnssec
@@ -1732,12 +1769,18 @@ def do_dnssec(domain, resolver):
 
     # Try AD flag via a validating resolver
     try:
+        # Whether a zone is signed is best judged by a resolver that actually
+        # validates. Honour --resolver when the user named one, since then they
+        # are testing that resolver; otherwise ask a known validating one,
+        # because many system and corporate resolvers do not validate. Either
+        # way, name the server that answered.
+        ns = ad_server or "8.8.8.8"
         req = dns.message.make_query(domain, dns.rdatatype.A, want_dnssec=True)
         req.flags |= dns.flags.AD
-        resp = dns.query.udp(req, "8.8.8.8", timeout=5)
+        resp = dns.query.udp(req, ns, timeout=resolver.lifetime)
         ad_set = bool(resp.flags & dns.flags.AD)
         if ad_set:
-            print(f"  {ok('AD (Authenticated Data) flag set — chain of trust validated by Google resolver')}")
+            print(f"  {ok(f'AD (Authenticated Data) flag set — chain of trust validated by {ns}')}")
         else:
             if ds_found and dnskey_found:
                 print(f"  {warn('AD flag not set — records exist but chain may be broken or resolver does not validate')}")
@@ -1996,25 +2039,24 @@ def load_config():
 
 def apply_config(args, cfg):
     """Apply config file defaults — CLI flags always win."""
-    if not cfg.has_section("defaults"):
-        return
+    if cfg.has_section("defaults"):
+        d = cfg["defaults"]
 
-    d = cfg["defaults"]
+        if not args.resolver and d.get("resolver"):
+            args.resolver = d.get("resolver")
 
-    if not args.resolver and d.get("resolver"):
-        args.resolver = d.get("resolver")
+        # None means no --timeout was typed; main fills the default afterwards.
+        if args.timeout is None and d.get("timeout"):
+            try:
+                args.timeout = float(d.get("timeout"))
+            except ValueError:
+                pass
 
-    if args.timeout == 5.0 and d.get("timeout"):
-        try:
-            args.timeout = float(d.get("timeout"))
-        except ValueError:
-            pass
+        if not args.hide_empty and d.getboolean("hide_empty", fallback=False):
+            args.hide_empty = True
 
-    if not args.hide_empty and d.getboolean("hide_empty", fallback=False):
-        args.hide_empty = True
-
-    if not args.no_color and d.getboolean("no_color", fallback=False):
-        args.no_color = True
+        if not args.no_color and d.getboolean("no_color", fallback=False):
+            args.no_color = True
 
     # Always-run checks
     if cfg.has_section("checks"):
@@ -2023,6 +2065,13 @@ def apply_config(args, cfg):
             attr = flag.replace("-", "_")
             if hasattr(args, attr) and not getattr(args, attr):
                 setattr(args, attr, True)
+
+    # Extra entries, appended to the built-in lists before any check runs.
+    for section, key, target in (("rbl", "extra_lists", RBL_LISTS),
+                                 ("subdomains", "extra_subs", COMMON_SUBDOMAINS)):
+        if cfg.has_section(section):
+            extra = [v.strip() for v in cfg[section].get(key, "").split(",")]
+            target.extend(v for v in extra if v and v not in target)
 
 
 def create_default_config():
@@ -2294,7 +2343,7 @@ def parse_args():
     p.add_argument("-r", "--records",  nargs="+", metavar="TYPE", default=ALL_TYPES,
                    help=f"Record types to query (default: all)\nAvailable: {' '.join(ALL_TYPES)}")
     p.add_argument("--resolver",       help="DNS resolver IP or hostname (default: system)")
-    p.add_argument("--timeout",        type=float, default=5.0,
+    p.add_argument("--timeout",        type=float, default=None,
                    help="Query timeout in seconds (default: 5)")
     p.add_argument("--hide-empty",     action="store_true",
                    help="Don't show record types with no data")
@@ -2354,7 +2403,9 @@ def parse_args():
 def load_domains_from_file(path):
     try:
         with open(path) as f:
-            return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+            # Strip first: a comment line may be indented.
+            lines = [l.strip() for l in f]
+        return [l for l in lines if l and not l.startswith("#")]
     except FileNotFoundError:
         print(f"{C.RED}Error: file not found: {path}{C.RESET}")
         sys.exit(1)
@@ -2386,6 +2437,8 @@ def main():
     # Load and apply config file (CLI flags override)
     cfg = load_config()
     apply_config(args, cfg)
+    if args.timeout is None:
+        args.timeout = 5.0
 
     # Handle --init-config
     if args.init_config:
@@ -2415,6 +2468,10 @@ def main():
         types = [t for t in types if t in ALL_TYPES]
 
     resolver = build_resolver(args.resolver, args.timeout)
+    # --resolver may be a hostname; build_resolver has already turned it into
+    # an IP, and dns.query.udp needs an IP.
+    ad_server = (str(resolver.nameservers[0])
+                 if args.resolver and resolver.nameservers else None)
 
     # Flags that participate in --all-checks
     ALL_CHECK_FLAGS = [
@@ -2481,7 +2538,7 @@ def main():
             if checks["subdomains"]:  do_subdomain_check(domain, timeout=args.timeout)
             if checks["dns_timing"]:  do_dns_timing(domain, timeout=args.timeout)
             if checks["propagation"]: do_propagation(domain, types, timeout=args.timeout)
-            if checks["dnssec"]:      do_dnssec(domain, resolver)
+            if checks["dnssec"]:      do_dnssec(domain, resolver, ad_server=ad_server)
             if checks["portscan"]:    do_port_scan(domain, resolver, timeout=2)
             if checks["cert_chain"]:  do_cert_chain(domain, timeout=args.timeout)
             if checks["rdns"]:        do_rdns(domain, resolver)
@@ -2489,14 +2546,17 @@ def main():
 
     # Mail headers — run once interactively, not per-domain
     if checks["mail_headers"]:
-        do_mail_headers()
+        do_mail_headers(resolver=resolver)
 
     # Bulk summary table
     if checks["summary"] and not args.json:
-        summary_rows = []
-        for domain, dns_results in all_results.items():
-            row = collect_summary_row(domain, dns_results, resolver, args.timeout)
-            summary_rows.append(row)
+        # Each row waits on TLS, HTTP and dozens of DNS lookups, so the
+        # domains go in parallel; ex.map keeps them in the original order.
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            summary_rows = list(ex.map(
+                lambda item: collect_summary_row(item[0], item[1],
+                                                 resolver, args.timeout),
+                all_results.items()))
         print_summary_table(summary_rows)
 
     if args.json:

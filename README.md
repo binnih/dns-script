@@ -6,7 +6,7 @@ A comprehensive DNS lookup tool for single domains or bulk lists. Covers standar
 
 ## Requirements
 
-Python 3.6+. Install dependencies with:
+Python 3.7+. Install dependencies with:
 
 ```bash
 pip3 install -r requirements.txt

@@ -10,6 +10,10 @@ to catch.
 Run with:  python3 -m unittest discover  (or: python3 test_dns_lookup.py)
 """
 
+import argparse
+import configparser
+import os
+import tempfile
 import unittest
 
 import dns_lookup as dl
@@ -137,18 +141,191 @@ class ParseDmarcTests(unittest.TestCase):
         self.assertIn("warn", self.levels("v=DMARC1; p=reject"))
 
 
-class RblResponseTests(unittest.TestCase):
-    """127.0.0.x means listed; anything else is the list refusing the query."""
+class FakeAddrResolver:
+    """Returns canned A answers, or raises, for rbl_check_one."""
+
+    def __init__(self, answers=None, exc=None):
+        self.answers = answers or []
+        self.exc = exc
+
+    def resolve(self, name, rtype):
+        if self.exc:
+            raise self.exc
+        return self.answers
+
+
+class RblCheckTests(unittest.TestCase):
+    """127.0.0.x means listed; anything else is the list refusing the query.
+
+    These call rbl_check_one. An earlier version of this class asserted things
+    about string literals instead, so the bug fixed in aaf7ed9 — every IP
+    reported as listed — could have come back with the suite green.
+    """
+
+    def check(self, **kw):
+        return dl.rbl_check_one("4.3.2.1", "zen.example", FakeAddrResolver(**kw))
 
     def test_genuine_listing(self):
-        self.assertTrue(any(a.startswith("127.0.0.") for a in ["127.0.0.2"]))
+        _, listed, err = self.check(answers=["127.0.0.2"])
+        self.assertIs(listed, True)
+        self.assertIsNone(err)
 
     def test_public_resolver_refusal_is_not_a_listing(self):
         # Spamhaus answers 127.255.255.x when it refuses a query. Treating that
         # as a hit reported every IP on the internet as blacklisted.
         for code in ("127.255.255.252", "127.255.255.254", "127.255.255.255"):
             with self.subTest(code=code):
-                self.assertFalse(code.startswith("127.0.0."))
+                _, listed, err = self.check(answers=[code])
+                self.assertIsNot(listed, True)
+                self.assertIsNotNone(err)
+
+    def test_nxdomain_means_not_listed(self):
+        _, listed, err = self.check(exc=dl.dns.resolver.NXDOMAIN())
+        self.assertIs(listed, False)
+        self.assertIsNone(err)
+
+    def test_timeout_is_an_error_not_a_clean_result(self):
+        _, listed, err = self.check(exc=dl.dns.exception.Timeout())
+        self.assertIsNone(listed)
+        self.assertIsNotNone(err)
+
+    def test_the_chosen_resolver_is_the_one_asked(self):
+        # Without this, blacklist queries went to the system resolver and
+        # --resolver was silently ignored.
+        asked = []
+
+        class Recorder(FakeAddrResolver):
+            def resolve(self, name, rtype):
+                asked.append(name)
+                return ["127.0.0.2"]
+
+        dl.rbl_check_one("4.3.2.1", "zen.example", Recorder())
+        self.assertEqual(asked, ["4.3.2.1.zen.example"])
+
+
+class RblVerdictTests(unittest.TestCase):
+    """The summary column must not call an unanswered list clean."""
+
+    def rows(self, *triples):
+        return [("l%d" % i, hit, err) for i, (hit, err) in enumerate(triples)]
+
+    def test_any_listing_wins(self):
+        self.assertEqual(dl.rbl_verdict(self.rows((True, None), (False, None))),
+                         "LISTED")
+
+    def test_all_answered_and_none_listed_is_clean(self):
+        self.assertEqual(dl.rbl_verdict(self.rows((False, None), (False, None))),
+                         "clean")
+
+    def test_some_refused_is_partial_not_clean(self):
+        self.assertEqual(dl.rbl_verdict(self.rows((False, None), (None, "refused"))),
+                         "partial")
+
+    def test_all_refused_is_unknown_not_clean(self):
+        self.assertEqual(dl.rbl_verdict(self.rows((None, "refused"), (None, "timeout"))),
+                         "?")
+
+
+class UnfoldHeadersTests(unittest.TestCase):
+    """Email headers fold over several lines; parsing them line by line
+    lost the hosts and IPs that sit on the continuation lines."""
+
+    def test_continuation_lines_join_the_header_above(self):
+        raw = "Received: from a.test\n        by b.test\nFrom: x@y.test\n"
+        self.assertEqual(dl.unfold_headers(raw),
+                         ["Received: from a.test by b.test", "From: x@y.test"])
+
+    def test_tab_continuation_also_joins(self):
+        self.assertEqual(dl.unfold_headers("A: 1\n\tmore\n"), ["A: 1 more"])
+
+    def test_leading_space_with_nothing_above_is_kept(self):
+        self.assertEqual(dl.unfold_headers("   orphan\n"), ["   orphan"])
+
+    def test_bracketed_ip_on_a_folded_line_becomes_findable(self):
+        raw = ("Received: from mail.test (mail.test.\n"
+               "        [209.85.220.41])\n        by mx.test;\n")
+        unfolded = dl.unfold_headers(raw)
+        self.assertEqual(len(unfolded), 1)
+        self.assertIn("[209.85.220.41]", unfolded[0])
+        self.assertIn("by mx.test", unfolded[0])
+
+
+class LoadDomainsTests(unittest.TestCase):
+    def test_indented_comments_and_blank_lines_are_skipped(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write("# one\n  # two\n\n  example.com  \nb.test\n")
+            path = f.name
+        try:
+            self.assertEqual(dl.load_domains_from_file(path),
+                             ["example.com", "b.test"])
+        finally:
+            os.unlink(path)
+
+
+class ApplyConfigTests(unittest.TestCase):
+    def args(self, **kw):
+        base = dict(resolver=None, timeout=None, hide_empty=False, no_color=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def cfg(self, text):
+        c = configparser.ConfigParser()
+        c.read_string(text)
+        return c
+
+    def test_explicit_cli_timeout_beats_the_config(self):
+        # The old check compared against 5.0, so --timeout 5.0 looked unset.
+        a = self.args(timeout=5.0)
+        dl.apply_config(a, self.cfg("[defaults]\ntimeout = 30\n"))
+        self.assertEqual(a.timeout, 5.0)
+
+    def test_config_timeout_applies_when_no_flag_was_given(self):
+        a = self.args()
+        dl.apply_config(a, self.cfg("[defaults]\ntimeout = 30\n"))
+        self.assertEqual(a.timeout, 30.0)
+
+    def test_extra_subdomains_reach_the_probe_list(self):
+        before = list(dl.COMMON_SUBDOMAINS)
+        try:
+            dl.apply_config(self.args(),
+                            self.cfg("[subdomains]\nextra_subs = erp, crm\n"))
+            self.assertIn("erp", dl.COMMON_SUBDOMAINS)
+            self.assertIn("crm", dl.COMMON_SUBDOMAINS)
+        finally:
+            dl.COMMON_SUBDOMAINS[:] = before
+
+    def test_extra_rbl_lists_reach_the_blacklist_list(self):
+        before = list(dl.RBL_LISTS)
+        try:
+            dl.apply_config(self.args(),
+                            self.cfg("[rbl]\nextra_lists = x.example\n"))
+            self.assertIn("x.example", dl.RBL_LISTS)
+        finally:
+            dl.RBL_LISTS[:] = before
+
+    def test_extras_are_not_added_twice(self):
+        before = list(dl.RBL_LISTS)
+        try:
+            cfg = self.cfg("[rbl]\nextra_lists = %s\n" % dl.RBL_LISTS[0])
+            dl.apply_config(self.args(), cfg)
+            self.assertEqual(dl.RBL_LISTS, before)
+        finally:
+            dl.RBL_LISTS[:] = before
+
+
+class ProviderHintSpfReuseTests(unittest.TestCase):
+    def test_a_supplied_spf_record_skips_the_txt_lookup(self):
+        asked = []
+
+        class R:
+            def resolve(self, name, rtype):
+                asked.append(rtype)
+                raise dl.dns.resolver.NXDOMAIN
+
+        providers, _ = dl.dkim_provider_hints(
+            "a.test", R(), spf_txt="v=spf1 include:spf.protection.outlook.com -all")
+        self.assertIn("Microsoft 365", providers)
+        self.assertEqual(asked, ["MX"])
 
 
 class ReverseIpTests(unittest.TestCase):
