@@ -934,3 +934,32 @@ class DnssecZoneTests(unittest.TestCase):
             dl.do_dnssec("www.ietf.org", R())
         self.assertIn(("ietf.org", "DS"), asked)
         self.assertIn(("ietf.org", "DNSKEY"), asked)
+
+
+class SslCheckTests(unittest.TestCase):
+    CERT = {"subject": ((("commonName", "*.example.test"),),),
+            "issuer": ((("commonName", "Test CA"),),),
+            "notAfter": "Jan  1 00:00:00 2099 GMT",
+            "subjectAltName": (("DNS", "example.test"), ("DNS", "*.example.test"))}
+
+    def run_check(self, domain, verify_error=None):
+        def fake(d, timeout, verify=True):
+            if verify and verify_error:
+                raise verify_error
+            return self.CERT, "TLSv1.3"
+        out = io.StringIO()
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=fake), \
+             contextlib.redirect_stdout(out):
+            dl.do_ssl_check(domain)
+        return out.getvalue()
+
+    def test_wildcard_covers_one_label(self):
+        self.assertIn("matches www.example.test", self.run_check("www.example.test"))
+
+    def test_wildcard_cn_does_not_cover_two_labels(self):
+        self.assertIn("does NOT match", self.run_check("a.b.example.test"))
+
+    def test_trust_check_failure_is_reported(self):
+        out = self.run_check("example.test", verify_error=dl.socket.timeout())
+        self.assertIn("Trust check failed", out)
+        self.assertNotIn("is trusted", out)

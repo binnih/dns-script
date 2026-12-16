@@ -1098,10 +1098,11 @@ def do_ssl_check(domain, timeout=8):
             elif days_left < 30: exp_color = C.YELLOW
 
         # Check domain match
+        # SANs only: browsers ignore the CN, and "*" covers exactly one label.
         domain_match = any(
-            re.fullmatch(re.escape(s).replace(r"\*", "[^.]+"), domain)
+            re.fullmatch(re.escape(s).replace(r"\*", "[^.]+"), domain, re.IGNORECASE)
             for s in sans
-        ) or cn == domain or (cn.startswith("*.") and domain.endswith(cn[1:]))
+        )
 
         print(f"  {C.DIM}Common Name :{C.RESET}  {cn}")
         print(f"  {C.DIM}Issuer      :{C.RESET}  {issuer_o}")
@@ -1131,8 +1132,8 @@ def do_ssl_check(domain, timeout=8):
         except ssl.SSLCertVerificationError as e:
             reason = getattr(e, "verify_message", None) or str(e)
             print(f"  {fail(f'Not trusted: {reason}')}")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"  {warn(f'Trust check failed: {e or type(e).__name__}')}")
 
     except ConnectionRefusedError:
         print(f"  {fail('Port 443 refused — no HTTPS listener')}")
@@ -1640,7 +1641,7 @@ def print_summary_table(summary_rows):
     if not summary_rows:
         return
 
-    print(f"\n\n{C.BOLD}{C.CYAN}{'═' * 100}{C.RESET}")
+    print(f"\n\n{C.BOLD}{C.CYAN}{'═' * 114}{C.RESET}")
     print(f"{C.BOLD}{C.WHITE}  BULK SUMMARY{C.RESET}")
     print(f"{C.BOLD}{C.CYAN}{'═' * 114}{C.RESET}")
 
@@ -1782,9 +1783,8 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
     a_ip = row["a"]
     if a_ip and a_ip != "—":
         rev = reverse_ip(a_ip)
-        # quick subset for summary
         row["rbl"] = rbl_verdict(
-            [rbl_check_one(rev, rbl, resolver) for rbl in RBL_LISTS[:6]])
+            [rbl_check_one(rev, rbl, resolver) for rbl in RBL_LISTS])
     else:
         row["rbl"] = "—"
 
