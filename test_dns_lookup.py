@@ -14,7 +14,10 @@ import argparse
 import configparser
 import os
 import tempfile
+import contextlib
+import io
 import unittest
+from unittest import mock
 
 import dns_lookup as dl
 
@@ -96,6 +99,24 @@ class ParseSpfTests(unittest.TestCase):
 
     def test_plus_all_is_a_failure(self):
         self.assertIn("fail", self.levels("v=spf1 +all"))
+
+    def test_bare_all_means_plus_all(self):
+        self.assertIn("fail", self.levels("v=spf1 a mx all"))
+
+    def test_all_inside_a_hostname_is_not_the_all_rule(self):
+        levels = self.levels("v=spf1 include:all.test")
+        self.assertNotIn("fail", levels)
+        self.assertNotIn("ok", levels)
+
+    def test_bare_a_and_mx_count_as_lookups(self):
+        txt = ("v=spf1 " + " ".join(f"include:h{i}.test" for i in range(9))
+               + " a mx -all")
+        msgs = [m for level, m in dl.parse_spf(txt) if level == "warn"]
+        self.assertTrue(any("~11 DNS lookups" in m for m in msgs), msgs)
+
+    def test_ip4_and_all_are_not_lookups(self):
+        txt = "v=spf1 " + " ".join(f"ip4:10.0.0.{i}" for i in range(12)) + " -all"
+        self.assertFalse([m for _, m in dl.parse_spf(txt) if "limit is 10" in m])
 
     def test_includes_are_reported(self):
         msgs = [m for level, m in dl.parse_spf("v=spf1 include:a.test -all")
@@ -302,6 +323,19 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertIn("x.example", dl.RBL_LISTS)
         finally:
             dl.RBL_LISTS[:] = before
+
+    def test_always_run_turns_on_a_check(self):
+        a = self.args(whois=False)
+        dl.apply_config(a, self.cfg("[checks]\nalways_run = whois\n"))
+        self.assertTrue(a.whois)
+
+    def test_always_run_ignores_non_check_options(self):
+        # "watch" set to True used to start an endless 1-second loop.
+        a = self.args(watch=None, json=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dl.apply_config(a, self.cfg("[checks]\nalways_run = watch,json\n"))
+        self.assertIsNone(a.watch)
+        self.assertFalse(a.json)
 
     def test_extras_are_not_added_twice(self):
         before = list(dl.RBL_LISTS)
@@ -620,3 +654,283 @@ class StructureRecordTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class DetectCdnTests(unittest.TestCase):
+    def test_cloudflare_ip_is_detected(self):
+        self.assertEqual(dl.detect_cdn({"a": ["104.16.132.229"]}), {"Cloudflare"})
+
+    def test_other_104_and_172_ips_are_not_cloudflare(self):
+        # DigitalOcean, and a 172.x outside 172.64.0.0/13
+        self.assertEqual(dl.detect_cdn({"a": ["104.131.1.1", "172.100.1.1"]}), set())
+
+    def test_regex_signatures_still_match(self):
+        self.assertEqual(dl.detect_cdn({"cname": ["x.cloudfront.net"]}), {"AWS CloudFront"})
+
+
+class AxfrVerdictTests(unittest.TestCase):
+    def run_axfr(self, error):
+        out = io.StringIO()
+        with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test", "ns2.test"]), \
+             mock.patch.object(dl, "resolve_ips", return_value=["192.0.2.1"]), \
+             mock.patch.object(dl.dns.query, "xfr", side_effect=error), \
+             contextlib.redirect_stdout(out):
+            dl.do_axfr("example.test", None)
+        return out.getvalue()
+
+    def test_timeouts_are_not_reported_as_blocked(self):
+        out = self.run_axfr(dl.dns.exception.Timeout())
+        self.assertNotIn("good", out)
+        self.assertIn("Could not test 2 of 2", out)
+
+    def test_refusals_are_reported_as_blocked(self):
+        out = self.run_axfr(ConnectionResetError())
+        self.assertIn("blocked on all nameservers", out)
+
+
+class DkimVerdictTests(unittest.TestCase):
+    def test_working_key_wins_over_revoked_ones(self):
+        found = [("old", "v=DKIM1; p=", "revoked"), ("s1", "v=DKIM1; p=AB", "ok")]
+        self.assertEqual(dl.dkim_verdict(found, None, None), "s1")
+
+    def test_dangling_cname(self):
+        found = [("s1", "", "dangling")]
+        self.assertEqual(dl.dkim_verdict(found, None, None), "cname-err")
+
+    def test_revoked_wildcard(self):
+        self.assertEqual(dl.dkim_verdict([], ("v=DKIM1; p=", "revoked"), None), "revoked")
+
+    def test_working_wildcard_shows_as_star(self):
+        self.assertEqual(dl.dkim_verdict([], ("v=DKIM1; p=AB", "ok"), None), "*")
+
+    def test_namespace_present_but_unmatched(self):
+        self.assertEqual(dl.dkim_verdict([], None, "present"), "unguessed")
+
+    def test_nothing_known(self):
+        self.assertEqual(dl.dkim_verdict([], None, "absent"), "?")
+
+
+class RedirectTests(unittest.TestCase):
+    def follow(self, location):
+        import urllib.error
+        seen = []
+
+        class Opener:
+            def open(self, req, timeout):
+                seen.append(req.full_url)
+                if len(seen) == 1:
+                    raise urllib.error.HTTPError(req.full_url, 301, "Moved",
+                                                 {"Location": location}, None)
+                return mock.Mock(status=200)
+
+        with mock.patch.object(dl.urllib.request, "build_opener", return_value=Opener()):
+            dl.http_check_one("https://a.test/dir/page")
+        return seen[1]
+
+    def test_relative_location(self):
+        self.assertEqual(self.follow("next/page"), "https://a.test/dir/next/page")
+
+    def test_protocol_relative_location(self):
+        self.assertEqual(self.follow("//cdn.test/p"), "https://cdn.test/p")
+
+    def test_absolute_path_location(self):
+        self.assertEqual(self.follow("/x"), "https://a.test/x")
+
+
+class FakeHostResolver:
+    """Answers A queries from a dict; everything else is NXDOMAIN."""
+    def __init__(self, answers):
+        self.answers = answers
+
+    def resolve(self, name, rtype):
+        if rtype == "A" and name in self.answers:
+            return self.answers[name]
+        raise FakeNXDOMAIN()
+
+
+class SubdomainWildcardTests(unittest.TestCase):
+    def run_probe(self, resolver):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.do_subdomain_check("example.test", resolver)
+        return out.getvalue()
+
+    def test_wildcard_hits_are_hidden(self):
+        class Wild(FakeHostResolver):
+            def resolve(self, name, rtype):
+                if name == "api.example.test" and rtype == "A":
+                    return ["192.0.2.9"]
+                if rtype == "A":
+                    return ["192.0.2.1"]
+                raise FakeNXDOMAIN()
+        out = self.run_probe(Wild({}))
+        self.assertIn("Wildcard", out)
+        self.assertIn("api.example.test", out)
+        self.assertIn("Found 1 subdomain", out)
+
+    def test_pure_wildcard_says_all_names_matched(self):
+        class Wild(FakeHostResolver):
+            def resolve(self, name, rtype):
+                if rtype == "A":
+                    return ["192.0.2.1"]
+                raise FakeNXDOMAIN()
+        out = self.run_probe(Wild({}))
+        self.assertIn(f"All {len(dl.COMMON_SUBDOMAINS)} probed names", out)
+        self.assertNotIn("may still be real", out)
+
+    def test_names_matching_the_wildcard_are_listed_not_hidden(self):
+        class Proxied(FakeHostResolver):
+            # Real names share the wildcard's IP, as with Cloudflare's proxy;
+            # only "www" differs.
+            def resolve(self, name, rtype):
+                if rtype != "A":
+                    raise FakeNXDOMAIN()
+                return ["192.0.2.2"] if name == "www.example.test" else ["192.0.2.1"]
+        out = self.run_probe(Proxied({}))
+        self.assertIn("may still be real", out)
+        self.assertIn("mail", out.split("may still be real")[1])
+
+    def test_no_wildcard_lists_real_names(self):
+        out = self.run_probe(FakeHostResolver({"www.example.test": ["192.0.2.1"]}))
+        self.assertNotIn("Wildcard", out)
+        self.assertIn("www.example.test", out)
+
+
+class SummaryDmarcTests(unittest.TestCase):
+    def test_two_records_are_invalid(self):
+        class R:
+            def resolve(self, name, rtype):
+                if name == "_dmarc.example.test":
+                    return [FakeTXT(b"v=DMARC1; p=reject"), FakeTXT(b"v=DMARC1; p=none")]
+                raise FakeNXDOMAIN()
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=OSError), \
+             mock.patch.object(dl, "http_check_one", side_effect=OSError), \
+             mock.patch.object(dl, "check_dkim", return_value=([], [], [], [], None)), \
+             mock.patch.object(dl, "dkim_namespace_state", return_value="unknown"):
+            row = dl.collect_summary_row("example.test", {}, R(), 1)
+        self.assertEqual(row["dmarc"], "invalid")
+
+
+class HeadFallbackTests(unittest.TestCase):
+    def test_405_on_head_retries_with_get(self):
+        import urllib.error
+        methods = []
+
+        class Opener:
+            def open(self, req, timeout):
+                methods.append(req.get_method())
+                if req.get_method() == "HEAD":
+                    raise urllib.error.HTTPError(req.full_url, 405, "No", {}, None)
+                return mock.Mock(status=200)
+
+        with mock.patch.object(dl.urllib.request, "build_opener", return_value=Opener()):
+            _, code, chain, err = dl.http_check_one("https://a.test/")
+        self.assertEqual(methods, ["HEAD", "GET"])
+        self.assertEqual((code, err, len(chain)), (200, None, 1))
+
+
+class CertCnTests(unittest.TestCase):
+    def test_openssl3_format(self):
+        self.assertEqual(dl.cert_cn("C=BE, O=GlobalSign nv-sa, CN=GlobalSign Atlas R3"),
+                         "GlobalSign Atlas R3")
+
+    def test_libressl_format(self):
+        self.assertEqual(dl.cert_cn("/C=US/O=Let's Encrypt/CN=R11"), "R11")
+
+    def test_no_cn_falls_back_to_whole_line(self):
+        self.assertEqual(dl.cert_cn("OU=Root, O=X"), "OU=Root, O=X")
+
+
+class WatchTimeoutTests(unittest.TestCase):
+    def test_one_failed_poll_is_not_a_change(self):
+        ok = {"A": {"status": "ok", "records": [("a", "192.0.2.1", None)]}}
+        err = {"A": {"status": "error", "msg": "Query timed out"}}
+        polls = iter([ok, err, ok])
+        sleeps = iter([None, None, KeyboardInterrupt()])
+
+        def sleep(_):
+            e = next(sleeps)
+            if e:
+                raise e
+
+        out = io.StringIO()
+        args = argparse.Namespace(hide_empty=False)
+        with mock.patch.object(dl, "query_domain", side_effect=lambda *a: next(polls)), \
+             mock.patch.object(dl.time, "sleep", side_effect=sleep), \
+             contextlib.redirect_stdout(out):
+            dl.do_watch(["example.test"], ["A"], None, 1, args)
+        self.assertEqual(out.getvalue().count("No changes"), 2)
+
+
+class SummaryColourTests(unittest.TestCase):
+    def test_broken_dmarc_is_red(self):
+        out = io.StringIO()
+        with mock.patch.object(dl.C, "RED", "<R>"), mock.patch.object(dl.C, "GREEN", "<G>"), \
+             contextlib.redirect_stdout(out):
+            dl.print_summary_table([{"domain": "a.test", "dmarc": "invalid"},
+                                    {"domain": "b.test", "dmarc": "found"}])
+        self.assertIn("<R>invalid", out.getvalue())
+        self.assertIn("<R>found", out.getvalue())
+
+
+class OriginatingIpTests(unittest.TestCase):
+    def test_local_hops_are_skipped(self):
+        hdr = ("Received: from localhost (localhost [127.0.0.1])\n\tby mx.test\n"
+               "Received: from relay (relay [10.0.0.5])\n\tby mx.test\n"
+               "Received: from mail.sender.test (mail.sender.test [8.8.4.4])\n\tby mx.test\n")
+        out = io.StringIO()
+        with mock.patch.object(dl, "rbl_check_one", side_effect=lambda rev, rbl, r: (rbl, False, None)), \
+             contextlib.redirect_stdout(out):
+            dl.do_mail_headers(hdr, None)
+        self.assertIn("Originating IP: 8.8.4.4", out.getvalue())
+
+
+class DmarcLookupTests(unittest.TestCase):
+    class R:
+        def __init__(self, records):
+            self.records = records
+
+        def resolve(self, name, rtype):
+            if name in self.records:
+                return [FakeTXT(t) for t in self.records[name]]
+            raise dl.dns.resolver.NXDOMAIN()
+
+    def lookup(self, domain, records, zone="example.test."):
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value=zone):
+            return dl.dmarc_lookup(domain, self.R(records))
+
+    def test_own_record_wins(self):
+        recs = {"_dmarc.mail.example.test": ["v=DMARC1; p=reject"],
+                "_dmarc.example.test": ["v=DMARC1; p=none"]}
+        self.assertEqual(self.lookup("mail.example.test", recs),
+                         (["v=DMARC1; p=reject"], "mail.example.test"))
+
+    def test_subdomain_falls_back_to_zone(self):
+        recs = {"_dmarc.example.test": ["v=DMARC1; p=reject; sp=none"]}
+        records, source = self.lookup("mail.example.test", recs)
+        self.assertEqual(source, "example.test")
+        self.assertEqual(dl.dmarc_policy(records[0], inherited=True), ("sp", "none"))
+
+    def test_inherited_without_sp_uses_p(self):
+        self.assertEqual(dl.dmarc_policy("v=DMARC1; p=reject", inherited=True), ("p", "reject"))
+
+    def test_nothing_anywhere(self):
+        self.assertEqual(self.lookup("mail.example.test", {}), ([], "mail.example.test"))
+
+
+class DnssecZoneTests(unittest.TestCase):
+    def test_subdomain_checks_keys_at_the_zone(self):
+        asked = []
+
+        class R:
+            lifetime = 1
+            def resolve(self, name, rtype):
+                asked.append((name, rtype))
+                raise dl.dns.resolver.NoAnswer()
+
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="ietf.org."), \
+             mock.patch.object(dl.dns.query, "udp", side_effect=OSError), \
+             contextlib.redirect_stdout(io.StringIO()):
+            dl.do_dnssec("www.ietf.org", R())
+        self.assertIn(("ietf.org", "DS"), asked)
+        self.assertIn(("ietf.org", "DNSKEY"), asked)

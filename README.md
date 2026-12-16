@@ -72,7 +72,7 @@ client2.is
 | `--http` | Check HTTP/HTTPS and follow redirect chain |
 | `--ssl` | Check SSL/TLS certificate (protocol, expiry, issuer, SANs, match, trust) |
 | `--cert-chain` | Verify full SSL certificate chain |
-| `--rbl` | Check IPs against 12 spam blacklists |
+| `--rbl` | Check IPs against 4 spam blacklists |
 | `--cdn` | Detect CDN or hosting provider |
 | `--mx-ports` | Check MX hosts for open ports 25/465/587 |
 | `--portscan` | Scan 20 common ports on domain A record IPs |
@@ -151,7 +151,7 @@ Connects to port 443 and inspects the certificate: negotiated TLS protocol versi
 Verifies the full certificate chain (leaf + intermediates + root). Catches misconfigured servers that work in browsers but break on some mail clients or APIs. Uses `openssl` CLI if available, falls back to the Python `ssl` module.
 
 ### Blacklist / RBL (`--rbl`)
-Checks the domain's A record IPs in parallel against 12 lists including Spamhaus ZEN, SpamCop, Barracuda, SORBS, and CBL. Only genuine listing responses (`127.0.0.x`) count as a hit; blocked or rate-limited replies are reported as "could not be checked" rather than false positives. Note that Spamhaus and some other lists refuse queries from large public resolvers — for accurate results, point `--resolver` at a private/local resolver.
+Checks the domain's A record IPs in parallel against 4 lists: Spamhaus ZEN (which covers SBL, XBL/CBL and PBL), SpamCop, Barracuda and UCEPROTECT. Only genuine listing responses (`127.0.0.x`) count as a hit; blocked or rate-limited replies are reported as "could not be checked" rather than false positives. Note that Spamhaus and some other lists refuse queries from large public resolvers — for accurate results, point `--resolver` at a private/local resolver.
 
 ### CDN / hosting detection (`--cdn`)
 Identifies provider from NS, A, and CNAME patterns. Covers Cloudflare, AWS CloudFront, Azure, Fastly, Akamai, Google Cloud, Vercel, Netlify, GitHub Pages, Bunny CDN, and Sucuri.
