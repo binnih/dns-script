@@ -251,7 +251,13 @@ def reverse_ip(ip):
 # ── Pretty printer ────────────────────────────────────────────────────────────
 
 def display_name(domain):
-    """xn--sland-ysa.is → "ísland.is (xn--sland-ysa.is)"; plain names unchanged."""
+    """xn--sland-ysa.is → "ísland.is (xn--sland-ysa.is)"; plain names unchanged.
+
+    A mistyped xn-- name is not detectable here: "xn--invalid" is well-formed
+    punycode for a string of rare Han characters, exactly as "xn--fiqs8s" is
+    for 中国, and it round-trips. So the decoded form can be meaningless, and
+    the ASCII name is always printed beside it for that reason.
+    """
     try:
         native = domain.encode("ascii").decode("idna")
     except UnicodeError:
@@ -940,9 +946,27 @@ def do_axfr(domain, resolver):
             untested += 1
             print(f"  {warn(f'{ns}: could not test — no A record')}")
             continue
-        try:
-            z = dns.zone.from_xfr(dns.query.xfr(ns_ips[0], domain, timeout=10))
-            print(f"  {C.RED}{C.BOLD}✘ ZONE TRANSFER SUCCEEDED on {ns} — security risk!{C.RESET}")
+        # Every address, not just the first: AXFR open on the second IP of a
+        # multi-homed nameserver is just as open, and testing one address only
+        # reported the domain as safe. Costs one more query per extra IP.
+        refused = 0
+        opened = False
+        for ip in ns_ips:
+            where = ns if len(ns_ips) == 1 else f"{ns} [{ip}]"
+            try:
+                z = dns.zone.from_xfr(dns.query.xfr(ip, domain, timeout=10))
+            except (dns.exception.FormError, dns.query.TransferError, ConnectionResetError):
+                # The server answered and said no (Route 53 does it by resetting TCP).
+                refused += 1
+                continue
+            except Exception as e:
+                err = str(e)
+                if "refused" in err.lower():
+                    refused += 1
+                else:
+                    print(f"  {warn(f'{where}: could not test — {err}')}")
+                continue
+            print(f"  {C.RED}{C.BOLD}✘ ZONE TRANSFER SUCCEEDED on {where} — security risk!{C.RESET}")
             names = sorted(z.nodes.keys())
             for name in names[:50]:
                 node = z[name]
@@ -951,17 +975,15 @@ def do_axfr(domain, resolver):
                         print(f"  {C.YELLOW}  {name}.{domain}.  {rdataset.ttl}  {rdataset.rdtype}  {rdata}{C.RESET}")
             if len(names) > 50:
                 print(f"  {C.DIM}  ... and {len(names) - 50} more records{C.RESET}")
+            opened = True
+        if opened:
             any_success = True
-        except (dns.exception.FormError, dns.query.TransferError, ConnectionResetError):
-            # The server answered and said no (Route 53 does it by resetting TCP).
+        elif refused == len(ns_ips):
             print(f"  {ok(f'AXFR refused by {ns}')}")
-        except Exception as e:
-            err = str(e)
-            if "refused" in err.lower():
-                print(f"  {ok(f'AXFR refused by {ns}')}")
-            else:
-                untested += 1
-                print(f"  {warn(f'{ns}: could not test — {err}')}")
+        else:
+            # One address answered neither way, so this nameserver is untested:
+            # a refusal from its other IPs says nothing about that one.
+            untested += 1
 
     if any_success:
         return
@@ -2686,7 +2708,10 @@ def main():
         domains += load_domains_from_file(args.file)
     bad = [d for d in domains if not to_ascii_domain(d)]
     if bad:
-        print(f"{C.YELLOW}Warning: invalid domain names skipped: {', '.join(bad)}{C.RESET}")
+        # Quoted: an empty or whitespace-only entry printed as nothing at all,
+        # so the warning named no name and read like a bug in the tool.
+        shown = ', '.join(repr(d) for d in bad)
+        print(f"{C.YELLOW}Warning: invalid domain names skipped: {shown}{C.RESET}")
     # dict.fromkeys drops repeats (after lowercasing) and keeps the order.
     domains = list(dict.fromkeys(a for a in map(to_ascii_domain, domains) if a))
 

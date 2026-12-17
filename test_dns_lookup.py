@@ -724,6 +724,32 @@ class AxfrVerdictTests(unittest.TestCase):
         out = self.run_axfr(ConnectionResetError())
         self.assertIn("blocked on all nameservers", out)
 
+    def run_two_ips(self, first, second):
+        """One nameserver with two addresses; each xfr call gets its own result."""
+        out = io.StringIO()
+        zone = mock.Mock(nodes={})
+        with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test"]), \
+             mock.patch.object(dl, "resolve_ips",
+                               return_value=["192.0.2.1", "192.0.2.2"]), \
+             mock.patch.object(dl.dns.query, "xfr", side_effect=[first, second]), \
+             mock.patch.object(dl.dns.zone, "from_xfr", return_value=zone), \
+             contextlib.redirect_stdout(out):
+            dl.do_axfr("example.test", None)
+        return out.getvalue()
+
+    def test_a_second_address_that_allows_axfr_is_still_caught(self):
+        """Only the first IP was tested, so an open second address read as safe."""
+        out = self.run_two_ips(ConnectionResetError(), "transfer")
+        self.assertIn("ZONE TRANSFER SUCCEEDED", out)
+        self.assertIn("192.0.2.2", out)
+        self.assertNotIn("blocked on all nameservers", out)
+
+    def test_one_address_that_times_out_leaves_the_nameserver_untested(self):
+        """A refusal from one IP says nothing about the IP that never answered."""
+        out = self.run_two_ips(ConnectionResetError(), dl.dns.exception.Timeout())
+        self.assertNotIn("blocked on all nameservers", out)
+        self.assertIn("Could not test 1 of 1", out)
+
 
 class DkimVerdictTests(unittest.TestCase):
     def test_working_key_wins_over_revoked_ones(self):
@@ -1340,6 +1366,12 @@ class RecordTypeFilterTests(unittest.TestCase):
     def test_one_good_type_among_bad_ones_still_runs(self):
         done = self.run_cli("--help")          # cheap proof the CLI itself works
         self.assertEqual(done.returncode, 0)
+
+    def test_a_blank_domain_is_named_in_the_warning(self):
+        """An unquoted empty name printed nothing, so the warning named no name."""
+        done = self.run_cli("")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("invalid domain names skipped: ''", done.stdout + done.stderr)
 
 
 class QuickDkimBudgetTests(unittest.TestCase):

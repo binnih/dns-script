@@ -140,7 +140,7 @@ Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colo
 Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and does a quick RBL check on the originating IP. Useful when a client reports mail going to spam.
 
 ### Zone transfer (`--axfr`)
-Attempts AXFR against every NS. A successful transfer is flagged as a security risk and the returned records are dumped. Refused = pass.
+Attempts AXFR against every IP of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is flagged as a security risk and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe.
 
 ### HTTP / HTTPS (`--http`)
 HEAD request to both `https://` and `http://` (retried with GET if the server answers HEAD with 405/501), manually follows the full redirect chain, prints each hop with its status code.
@@ -281,7 +281,7 @@ python3 dns_lookup.py --init-config
 python3 -m unittest discover
 ```
 
-162 tests, run on every push and pull request by `.github/workflows/tests.yml`
+165 tests, run on every push and pull request by `.github/workflows/tests.yml`
 against Python 3.9, 3.11 and 3.13. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
 parsing and the DMARC parent fallback, RBL responses, CDN ranges, AXFR and
 SSL verdicts, redirects, email headers, wildcard handling, watch diffs, the
