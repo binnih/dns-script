@@ -370,6 +370,20 @@ def display_results(domain, results, hide_empty=False):
             break
         else:
             print_error(rtype, data.get("msg", "unknown error"))
+    private = private_nameservers(results)
+    if private:
+        print(f"\n  {warn(f'Nameserver {private[0]} has a private name: your resolver may serve an internal copy of this zone (split-horizon DNS)')}")
+        print(f"    Records the public sees may differ; compare with --resolver 1.1.1.1")
+
+
+PRIVATE_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".localdomain", ".corp", ".home")
+
+
+def private_nameservers(results):
+    """NS names that only resolve inside a private network."""
+    ns = results.get("NS", {})
+    names = [r[1].rstrip(".").lower() for r in ns.get("records", [])] if ns.get("status") == "ok" else []
+    return [n for n in names if n.endswith(PRIVATE_SUFFIXES)]
 
 
 # ── WHOIS ─────────────────────────────────────────────────────────────────────

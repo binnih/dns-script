@@ -2251,5 +2251,20 @@ class AuditFixTests(unittest.TestCase):
         self.assertEqual(opened.call_args.kwargs.get("encoding"), "utf-8")
 
 
+
+class PrivateNameserverTests(unittest.TestCase):
+    def ns(self, *names):
+        return {"NS": {"status": "ok", "records": [(300, n, {}) for n in names]}}
+
+    def test_private_names_flagged(self):
+        self.assertEqual(dl.private_nameservers(self.ns("ns01.alnet.local.", "ns2.Corp.LAN.")),
+                         ["ns01.alnet.local", "ns2.corp.lan"])
+
+    def test_public_names_and_missing_ns_ignored(self):
+        self.assertEqual(dl.private_nameservers(self.ns("aron.ns.cloudflare.com.", "ns.mylocal.com.")), [])
+        self.assertEqual(dl.private_nameservers({"NS": {"status": "noanswer"}}), [])
+        self.assertEqual(dl.private_nameservers({}), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
