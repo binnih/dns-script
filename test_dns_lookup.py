@@ -1933,6 +1933,11 @@ class MailProviderNoteTests(unittest.TestCase):
         self.assertEqual(self.note("autoconfig.reginn.test", ["autoconfig.hoster.test"],
                                    ["eu-smtp-inbound-1.mimecast.com."]), "")
 
+    def test_filters_with_regional_or_small_business_hosts_are_known(self):
+        for mx in ("za-smtp-inbound-1.mimecast.co.za.", "mx1-us1.ppe-hosted.com."):
+            self.assertEqual(self.note("autoconfig.reginn.test", ["autoconfig.hoster.test"], [mx]),
+                             "", mx)
+
     def test_silent_host_says_where_it_points(self):
         fqdn = "autoconfig.reginn.test"
         r = FakeVerifyResolver({(fqdn, "A"): ["185.112.145.56"],

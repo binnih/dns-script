@@ -1504,7 +1504,8 @@ REALM_HOSTS = ("login.microsoftonline.com", "login.microsoftonline.us")
 
 # Mail filtering services: an MX here hides where the mail is really read.
 MAIL_FILTERS = {
-    "mimecast.com", "pphosted.com", "barracudanetworks.com", "antispameurope.com",
+    "mimecast.com", "mimecast.co.za", "pphosted.com", "ppe-hosted.com",
+    "barracudanetworks.com", "antispameurope.com",
     "sophos.com", "trendmicro.com", "trendmicro.eu", "mailcontrol.com",
     "messagelabs.com", "iphmx.com",
 }
@@ -1661,12 +1662,16 @@ def mail_provider_note(fqdn, cnames, resolver):
     if first not in CREDENTIAL_CLIENTS or not cnames:
         return ""
     try:
-        mx = {site(str(r.exchange)) for r in resolver.resolve(mail_domain, "MX")}
+        hosts = [str(r.exchange).rstrip(".").lower() for r in resolver.resolve(mail_domain, "MX")]
     except Exception:
         return ""
-    mx.discard("")  # null MX ".": the domain takes no mail
+    hosts = [h for h in hosts if h]  # null MX ".": the domain takes no mail
+    # Full hostnames, not site(): mimecast.co.za would shrink to co.za.
+    if any(h.endswith("." + f) for h in hosts for f in MAIL_FILTERS):
+        return ""
+    mx = {site(h) for h in hosts}
     target = site(cnames[0])
-    if not mx or target in mx or mx & MAIL_FILTERS:
+    if not mx or target in mx:
         return ""
     return (f"; points to {target}, but mail (MX) is at {', '.join(sorted(mx))}: "
             "leftover from an old mail provider?")
