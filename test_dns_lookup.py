@@ -1881,6 +1881,16 @@ class MailProviderNoteTests(unittest.TestCase):
                                    ["mx.outlook.com."]), "")
         self.assertEqual(self.note("autoconfig.reginn.test", ["autoconfig.1984.is"], ["."]), "")
 
+    def test_owned_microsoft_365_behind_a_mail_filter_gets_no_note(self):
+        fqdn = "autodiscover.reginn.test"
+        r = FakeVerifyResolver({(fqdn, "A"): ["52.97.1.1"],
+                                ("reginn.test", "MX"): [FakeMX("eu-smtp-inbound-1.mimecast.com.")]})
+        with mock.patch.object(dl, "m365_realm", return_value="Managed"):
+            verdict, detail = dl.verify_host(fqdn, {"CNAME": ["autodiscover.outlook.com"]},
+                                             VerifyHostTests.APEX, r)
+        self.assertEqual(verdict, "OWNED")
+        self.assertNotIn("leftover", detail)
+
     def test_silent_host_says_where_it_points(self):
         fqdn = "autoconfig.reginn.test"
         r = FakeVerifyResolver({(fqdn, "A"): ["185.112.145.56"],

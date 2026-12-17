@@ -1654,6 +1654,10 @@ def mail_provider_note(fqdn, cnames, resolver):
 def verify_host(fqdn, records, apex, resolver, timeout=8):
     """Return (verdict, detail) for one subdomain taken from the zone."""
     verdict, detail = judge_host(fqdn, records, apex, resolver, timeout)
+    if verdict == "OWNED":
+        # Proof beats a provider mismatch: Microsoft 365 behind a mail filter
+        # (MX at Mimecast, autodiscover at Outlook) is a correct setup.
+        return verdict, detail
     return verdict, detail + mail_provider_note(fqdn, records.get("CNAME", []), resolver)
 
 
