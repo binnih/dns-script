@@ -2427,7 +2427,7 @@ def do_dnssec(domain, resolver, ad_server=None):
     if zone != domain:
         print(f"  {C.DIM}  {domain} is inside zone {zone} — checking the zone's keys{C.RESET}")
 
-    ds_found = dnskey_found = False
+    ds_found = dnskey_found = lookup_failed = False
     weak = set()
     try:
         for r in cd.resolve(zone, "DS"):
@@ -2438,6 +2438,7 @@ def do_dnssec(domain, resolver, ad_server=None):
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         pass
     except Exception as e:
+        lookup_failed = True
         print(f"  {info(f'DS lookup failed: {e}')}")
     try:
         keys = cd.resolve(zone, "DNSKEY")
@@ -2449,20 +2450,26 @@ def do_dnssec(domain, resolver, ad_server=None):
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         pass
     except Exception as e:
+        lookup_failed = True
         print(f"  {info(f'DNSKEY lookup failed: {e}')}")
 
     if weak:
         print(f"  {warn('Outdated crypto (RFC 8624): ' + ', '.join(sorted(weak)) + ' — move to algorithm 13 and SHA-256 digests')}")
-    if not ds_found and not dnskey_found:
+    # A failed lookup is not a missing record: let the SERVFAIL and AD
+    # verdicts below speak instead (resolvers that ignore CD fail here).
+    if lookup_failed:
+        pass
+    elif not ds_found and not dnskey_found:
         print(f"  {warn(f'{zone} is not signed — DNSSEC is not in use (optional; it guards against forged answers)')}")
         return
-    if not ds_found:
+    elif not ds_found:
         print(f"  {warn('Zone is signed but the parent has no DS record — nobody validates it; add the DS at the registrar')}")
         return
-    if not dnskey_found:
+    elif not dnskey_found:
         print(f"  {fail('BROKEN: the parent has a DS record but the zone has no DNSKEY — validating resolvers will fail to resolve it')}")
         return
-    print(f"  {ok('DS at the parent and DNSKEY in the zone')}")
+    else:
+        print(f"  {ok('DS at the parent and DNSKEY in the zone')}")
 
     if resp.rcode() == dns.rcode.SERVFAIL:
         # SERVFAIL that goes away with CD means the signatures failed to validate.
@@ -2473,7 +2480,7 @@ def do_dnssec(domain, resolver, ad_server=None):
         if unchecked:
             print(f"  {fail(f'BROKEN: signatures fail validation at {ns} — users of validating resolvers cannot reach {domain}')}")
         else:
-            print(f"  {fail(f'{ns} answers SERVFAIL even without validation — a nameserver problem, not DNSSEC')}")
+            print(f"  {fail(f'{ns} answers SERVFAIL even without validation — a nameserver problem, or {ns} ignores the checking-disabled flag')}")
         return
 
     # Signatures arrive with the answer, or with the denial when there is no A.

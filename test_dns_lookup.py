@@ -996,12 +996,14 @@ class DnssecTests(unittest.TestCase):
 
     def run_check(self, domain="example.test", rcode="NOERROR", cd_rcode="NOERROR",
                   ad=True, zone="example.test", records=("DS", "DNSKEY"),
-                  alg=13, digest=2, down=()):
+                  alg=13, digest=2, down=(), failing=()):
         asked = []
 
         class CD:
             def resolve(self, name, rtype):
                 asked.append((name, rtype))
+                if rtype in failing:
+                    raise dl.dns.resolver.NoNameservers()
                 if rtype not in records:
                     raise dl.dns.resolver.NoAnswer()
                 if rtype == "DS":
@@ -1039,7 +1041,7 @@ class DnssecTests(unittest.TestCase):
 
     def test_servfail_without_validation_is_not_blamed_on_dnssec(self):
         out, _ = self.run_check(rcode="SERVFAIL", cd_rcode="SERVFAIL", ad=False)
-        self.assertIn("not DNSSEC", out)
+        self.assertIn("a nameserver problem", out)
 
     def test_missing_domain_stops_before_climbing(self):
         out, asked = self.run_check(domain="gone.test", rcode="NXDOMAIN")
@@ -1065,6 +1067,11 @@ class DnssecTests(unittest.TestCase):
     def test_nobody_answering_stops(self):
         out, _ = self.run_check(down={"1.1.1.1", "10.0.0.1"})
         self.assertIn("No resolver answered", out)
+
+    def test_failed_key_lookup_is_not_read_as_missing_keys(self):
+        out, _ = self.run_check(rcode="SERVFAIL", ad=False, failing=("DNSKEY",))
+        self.assertNotIn("no DNSKEY", out)
+        self.assertIn("BROKEN: signatures fail validation", out)
 
     def test_ds_without_dnskey_is_broken(self):
         self.assertIn("BROKEN: the parent has a DS", self.run_check(records=("DS",))[0])
