@@ -2203,5 +2203,53 @@ class CaaTests(unittest.TestCase):
         self.assertNotIn("pki.goog", out)
 
 
+class AuditFixTests(unittest.TestCase):
+    """Subdomains use their zone's nameservers; SPF/DMARC picked as receivers do."""
+
+    class NS:
+        """Only the zone apex example.test has NS records."""
+        def resolve(self, name, rtype):
+            if rtype == "NS" and name == "example.test":
+                return [mock.Mock(target="ns1.example.test.")]
+            if rtype == "A":
+                return ["192.0.2.53"]
+            raise dl.dns.resolver.NoAnswer()
+
+    def test_axfr_on_a_subdomain_points_to_the_zone(self):
+        out = io.StringIO()
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."), \
+             contextlib.redirect_stdout(out):
+            self.assertIsNone(dl.do_axfr("www.example.test", self.NS()))
+        self.assertIn("run --axfr example.test", out.getvalue())
+        self.assertNotIn("No NS records", out.getvalue())
+
+    def test_propagation_on_a_subdomain_asks_the_zone_servers(self):
+        dl.get_resolver_list.cache_clear()
+        self.addCleanup(dl.get_resolver_list.cache_clear)
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."):
+            servers = dl.get_resolver_list("www.example.test", self.NS())
+        self.assertIn(("Auth:ns1", "192.0.2.53"), servers)
+
+    def test_spf_version_is_case_insensitive_and_whole(self):
+        self.assertTrue(dl.is_spf("V=SPF1 -all"))
+        self.assertTrue(dl.is_spf("v=spf1"))
+        self.assertFalse(dl.is_spf("v=spf10 -all"))
+        self.assertFalse(dl.is_spf("google-site-verification=v=spf1"))
+
+    def test_dmarc_record_must_start_with_the_version(self):
+        recs = {"_dmarc.example.test": ["v=DMARC1; p=reject", "note: we use DMARC1"]}
+        self.assertEqual(DmarcLookupTests().lookup("example.test", recs),
+                         (["v=DMARC1; p=reject"], "example.test"))
+
+    def test_domain_file_is_read_as_utf8(self):
+        with tempfile.NamedTemporaryFile("wb", suffix=".txt", delete=False) as f:
+            f.write("ísland.is\n".encode("utf-8"))
+        self.addCleanup(os.remove, f.name)
+        # Windows would otherwise read it in its own code page and mangle "í".
+        with mock.patch("builtins.open", wraps=open) as opened:
+            self.assertEqual(dl.load_domains_from_file(f.name), ["ísland.is"])
+        self.assertEqual(opened.call_args.kwargs.get("encoding"), "utf-8")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

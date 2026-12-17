@@ -243,6 +243,23 @@ def resolve_ns(domain, resolver):
         return []
 
 
+def zone_of(domain, resolver):
+    """The zone domain sits in (cmu.edu for www.cmu.edu); domain itself on failure.
+
+    NS, DS and DNSKEY exist only at the top of a zone, so a subdomain must be
+    checked there.
+    """
+    try:
+        return str(dns.resolver.zone_for_name(domain, resolver=resolver)).rstrip(".")
+    except Exception:
+        return domain
+
+
+def is_spf(txt):
+    """RFC 7208 §4.5: v=spf1 (any case) then a space or the end of the record."""
+    return re.match(r"v=spf1(\s|$)", txt, re.IGNORECASE) is not None
+
+
 def reverse_ip(ip):
     """Reverse an IPv4 address for PTR / RBL lookups: 1.2.3.4 → 4.3.2.1."""
     return ".".join(reversed(ip.split(".")))
@@ -453,15 +470,13 @@ def dmarc_lookup(domain, resolver):
             answers = resolver.resolve(f"_dmarc.{name}", "TXT")
         except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
             return []
-        return [t for t in (decode_txt(r) for r in answers) if "DMARC1" in t]
+        # RFC 7489 §6.6.3: only records starting with v=DMARC1 count.
+        return [t for t in (decode_txt(r) for r in answers) if t.lower().startswith("v=dmarc1")]
 
     records = get(domain)
     if records:
         return records, domain
-    try:
-        zone = str(dns.resolver.zone_for_name(domain, resolver=resolver)).rstrip(".")
-    except Exception:
-        return [], domain
+    zone = zone_of(domain, resolver)
     if zone != domain:
         parent = get(zone)
         if parent:
@@ -596,7 +611,7 @@ def dkim_provider_hints(domain, resolver, spf_txt=None):
         try:
             for r in resolver.resolve(domain, "TXT"):
                 txt = decode_txt(r)
-                if txt.startswith("v=spf1"):
+                if is_spf(txt):
                     haystack.append(txt.lower())
         except Exception:
             pass
@@ -808,7 +823,7 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
         answers = resolver.resolve(domain, "TXT")
         for r in answers:
             txt = decode_txt(r)
-            if txt.startswith("v=spf1"):
+            if is_spf(txt):
                 spf_records.append(txt)
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         pass
@@ -936,7 +951,12 @@ def do_axfr(domain, resolver):
     print_section_header("ZONE TRANSFER (AXFR)", C.MAGENTA)
     ns_list = resolve_ns(domain, resolver)
     if not ns_list:
-        print(f"  {fail('No NS records found')}")
+        zone = zone_of(domain, resolver)
+        if zone != domain:
+            # A transfer moves a whole zone; a name inside one has none of its own.
+            print(f"  {info(f'{domain} is inside zone {zone} — run --axfr {zone} to test its transfer')}")
+        else:
+            print(f"  {fail('No NS records found')}")
         return None
 
     zone = None
@@ -1899,7 +1919,8 @@ def get_resolver_list(domain, resolver):
     """
     resolvers = list(PROPAGATION_RESOLVERS)
     used = {label for label, _ in resolvers}
-    for ns_host in resolve_ns(domain, resolver):
+    # A subdomain has no NS of its own: its zone's servers answer for it.
+    for ns_host in resolve_ns(domain, resolver) or resolve_ns(zone_of(domain, resolver), resolver):
         ns_ips = resolve_ips(ns_host, resolver)
         if not ns_ips:
             continue
@@ -2420,10 +2441,7 @@ def do_dnssec(domain, resolver, ad_server=None):
 
     # DS and DNSKEY exist only at the top of a zone, never at www.example.com.
     cd = dnssec_resolver(ns, timeout)
-    try:
-        zone = str(dns.resolver.zone_for_name(domain, resolver=cd)).rstrip(".")
-    except Exception:
-        zone = domain
+    zone = zone_of(domain, cd)
     if zone != domain:
         print(f"  {C.DIM}  {domain} is inside zone {zone} — checking the zone's keys{C.RESET}")
 
@@ -3227,7 +3245,7 @@ def to_ascii_domain(name):
 
 def load_domains_from_file(path):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             # Strip first: a comment line may be indented.
             lines = [l.strip() for l in f]
         return [l for l in lines if l and not l.startswith("#")]

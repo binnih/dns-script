@@ -6,7 +6,7 @@ A comprehensive DNS lookup tool for single domains or bulk lists. Covers standar
 
 ## Requirements
 
-Python 3.7+. Install dependencies with:
+Python 3.11+. Install dependencies with:
 
 ```bash
 pip3 install -r requirements.txt
@@ -326,7 +326,7 @@ python3 dns_lookup.py --init-config
 python3 -m unittest discover
 ```
 
-165 tests, run on every push and pull request by `.github/workflows/tests.yml`
+The tests run on every push and pull request by `.github/workflows/tests.yml`
 against Python 3.11, 3.13 and 3.14. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
 parsing and the DMARC parent fallback, RBL responses, CDN ranges, AXFR and
 SSL verdicts, redirects, email headers, wildcard handling, watch diffs, the
