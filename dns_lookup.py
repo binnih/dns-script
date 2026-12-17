@@ -28,6 +28,7 @@ import ipaddress
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
+from functools import lru_cache
 from urllib.parse import urljoin
 import os
 import configparser
@@ -409,6 +410,10 @@ def parse_spf(txt):
         findings.append(("ok",   "'-all' hard fail — only listed servers may send"))
     elif q == "?":
         findings.append(("warn", "'?all' neutral — no guidance, treat as no SPF"))
+    elif re.search(r"\bredirect=", txt, re.IGNORECASE):
+        # RFC 7208 §6.1: with no 'all', redirect= supplies the result, so the
+        # record is complete. (With an 'all' present, receivers ignore it.)
+        findings.append(("ok", "redirect= stands in for 'all' — the policy comes from the redirect target"))
     else:
         findings.append(("warn", "No 'all' mechanism — incomplete SPF record"))
 
@@ -464,7 +469,7 @@ def dmarc_policy(txt, inherited=False):
         sp = re.search(r"\bsp=(\w+)", txt)
         if sp:
             return "sp", sp.group(1).lower()
-    p = re.search(r"\bp=(?![ct])([^;]+)", txt)
+    p = re.search(r"\bp=([^;]+)", txt)
     return "p", (p.group(1).strip().lower() if p else None)
 
 
@@ -516,6 +521,14 @@ COMMON_DKIM_SELECTORS = [
     "kl", "kl2",                                    # Klaviyo
     "key1", "key2", "dkim1", "mail1", "selector",   # common hand-picked names
 ]
+
+
+# How many selectors the summary table probes per domain. Guessing the whole
+# list costs ~60 DNS queries a domain, and a few hundred domains then hammer the
+# resolver hard enough to get rate-limited — which shows up as "?" and reads as
+# the domain's fault. The summary only needs one word, and "?" already means
+# "unknown", so it stops here; --mail-audit still probes every selector.
+QUICK_DKIM_SELECTORS = 25
 
 
 def date_dkim_selectors(year=None):
@@ -614,9 +627,8 @@ def classify_dkim_txt(txt):
         return None
     if "p" not in tags:
         return "malformed" if version else None
-    # Tag values may carry folding whitespace; strip it before deciding whether
-    # the key is genuinely empty (revoked) rather than merely wrapped.
-    return "ok" if "".join(tags["p"].split()) else "revoked"
+    # tags[] values are already stripped, so an empty p= is a revoked key.
+    return "ok" if tags["p"] else "revoked"
 
 
 def dangling_cname_target(exc):
@@ -713,7 +725,8 @@ def check_dkim(domain, resolver, extra_selectors=None, quick=False, spf_txt=None
 
     Args:
         extra_selectors: additional selectors to probe first.
-        quick: stop at the first hit (used by the summary table).
+        quick: stop at the first hit, and probe only the most likely
+            QUICK_DKIM_SELECTORS names (used by the summary table).
     Returns:
         (found, probed_selectors, providers, errors, wildcard) where found is a
         list of (selector, txt, status), errors counts selectors whose lookup
@@ -729,6 +742,8 @@ def check_dkim(domain, resolver, extra_selectors=None, quick=False, spf_txt=None
         for s in group:
             if s and s not in selectors:
                 selectors.append(s)
+    if quick:
+        selectors = selectors[:QUICK_DKIM_SELECTORS]
 
     found, errors = [], 0
     stop = threading.Event()
@@ -1040,15 +1055,25 @@ def do_http_check(domain):
 
 
 def _decode_der_cert(der_bytes):
-    """Parse a DER-encoded cert into the dict shape ssl.getpeercert() returns."""
+    """Parse a DER-encoded cert into the dict shape ssl.getpeercert() returns.
+
+    _test_decode_cert is private — the leading underscore means Python makes no
+    promise it will stay — and it is the only way the standard library can read
+    a certificate the handshake would not validate. Say so plainly if it goes,
+    rather than failing the whole SSL check with a bare AttributeError.
+    """
     import tempfile
+    decode_cert = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
+    if decode_cert is None:
+        raise RuntimeError("this Python can no longer decode an untrusted "
+                           "certificate (ssl._ssl._test_decode_cert is gone)")
     pem = ssl.DER_cert_to_PEM_cert(der_bytes)
     tmp = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
             f.write(pem)
             tmp = f.name
-        return ssl._ssl._test_decode_cert(tmp)
+        return decode_cert(tmp)
     finally:
         if tmp:
             os.remove(tmp)
@@ -1250,10 +1275,13 @@ def detect_cdn(field_map):
     Returns the set of detected provider names.
     """
     def hit(pattern, val):
+        # Strip the root dot here, not in the callers: a value straight from
+        # dnspython ends in "." and every signature anchored with $ would miss.
+        val = str(val).rstrip(".")
         if isinstance(pattern, str):
-            return re.search(pattern, str(val), re.IGNORECASE)
+            return re.search(pattern, val, re.IGNORECASE)
         try:
-            ip = ipaddress.ip_address(str(val))
+            ip = ipaddress.ip_address(val)
         except ValueError:
             return False
         return any(ip in net for net in pattern)
@@ -1290,6 +1318,11 @@ def do_cdn_detect(domain, resolver):
 
 # ── MX port reachability ──────────────────────────────────────────────────────
 
+# An MX target of "." is RFC 7505's way of saying the domain takes no mail.
+# str(exchange).rstrip(".") leaves it as "", which must not read as a broken host.
+NULL_MX_NOTE = "Null MX (.) — this domain accepts no mail by design (RFC 7505)"
+
+
 def do_mx_ports(domain, resolver):
     print_section_header("MX REACHABILITY", C.MAGENTA)
 
@@ -1311,7 +1344,8 @@ def do_mx_ports(domain, resolver):
     ports = [25, 465, 587]
     port_labels = {25: "SMTP", 465: "SMTPS", 587: "Submission"}
 
-    host_ip = {host: (resolve_ips(host, resolver) or [None])[0] for _, host in mx_hosts}
+    host_ip = {host: (resolve_ips(host, resolver) or [None])[0]
+               for _, host in mx_hosts if host}
     # All hosts and ports at once: filtered ports each wait out the full timeout.
     with ThreadPoolExecutor(max_workers=20) as ex:
         jobs = {(ip, port): ex.submit(scan_port, ip, port, 5)
@@ -1319,6 +1353,9 @@ def do_mx_ports(domain, resolver):
     is_open = {key: fut.result()[1] for key, fut in jobs.items()}
 
     for prio, host in mx_hosts:
+        if not host:
+            print(f"\n  {info(NULL_MX_NOTE)}")
+            continue
         print(f"\n  {C.BOLD}[prio {prio:>5}]  {host}{C.RESET}")
         ip = host_ip[host]
         if not ip:
@@ -1390,8 +1427,14 @@ def do_subdomain_check(domain, resolver):
         print(f"  {C.GREEN}{fqdn:<40}{C.RESET}  {C.DIM}{rtype}  {val_str}{C.RESET}")
 
 
+@lru_cache(maxsize=None)
 def get_resolver_list(domain, resolver):
-    """Return PROPAGATION_RESOLVERS + authoritative NS resolvers for the domain."""
+    """Return PROPAGATION_RESOLVERS + authoritative NS resolvers for the domain.
+
+    Cached because --dns-timing and --propagation both need it, and building it
+    costs an NS lookup plus an A lookup per nameserver. Under --all-checks that
+    was paid twice per domain for an answer that cannot have changed in between.
+    """
     resolvers = list(PROPAGATION_RESOLVERS)
     used = {label for label, _ in resolvers}
     for ns_host in resolve_ns(domain, resolver):
@@ -1409,7 +1452,7 @@ def get_resolver_list(domain, resolver):
             n += 1
         used.add(label)
         resolvers.append((label, ns_ip))
-    return resolvers
+    return tuple(resolvers)  # immutable: a cached list a caller edits is a trap
 
 
 # ── DNS timing ────────────────────────────────────────────────────────────────
@@ -1675,10 +1718,6 @@ def print_summary_table(summary_rows):
     if not summary_rows:
         return
 
-    print(f"\n\n{C.BOLD}{C.CYAN}{'═' * 114}{C.RESET}")
-    print(f"{C.BOLD}{C.WHITE}  BULK SUMMARY{C.RESET}")
-    print(f"{C.BOLD}{C.CYAN}{'═' * 114}{C.RESET}")
-
     # Header
     col_domain  = 35
     col_a       = 16
@@ -1688,6 +1727,17 @@ def print_summary_table(summary_rows):
     col_dkim    = 12
     col_rbl     = 8
     col_cdn     = 16
+
+    # Measured, not guessed: every cell below is printed as two spaces + the
+    # padded value, so hardcoded rules drifted shorter than the rows they frame.
+    cols  = (col_domain, col_a, col_ssl, col_http,
+             col_dmarc, col_dkim, col_rbl, col_cdn)
+    width = sum(cols) + 2 * len(cols)
+    rule  = "─" * (width - 2)
+
+    print(f"\n\n{C.BOLD}{C.CYAN}{'═' * width}{C.RESET}")
+    print(f"{C.BOLD}{C.WHITE}  BULK SUMMARY{C.RESET}")
+    print(f"{C.BOLD}{C.CYAN}{'═' * width}{C.RESET}")
 
     hdr = (
         f"  {'DOMAIN':<{col_domain}}"
@@ -1700,7 +1750,7 @@ def print_summary_table(summary_rows):
         f"  {'CDN/HOST':<{col_cdn}}"
     )
     print(f"\n{C.BOLD}{C.DIM}{hdr}{C.RESET}")
-    print(f"  {C.DIM}{'─' * 112}{C.RESET}")
+    print(f"  {C.DIM}{rule}{C.RESET}")
 
     for row in summary_rows:
         domain   = row.get("domain",   "—")[:col_domain]
@@ -1742,7 +1792,7 @@ def print_summary_table(summary_rows):
         )
         print(line)
 
-    print(f"  {C.DIM}{'─' * 112}{C.RESET}")
+    print(f"  {C.DIM}{rule}{C.RESET}")
     if any(r.get("dmarc", "").endswith("*") for r in summary_rows):
         print(f"  {C.DIM}DMARC * = no record of its own; policy taken from the parent domain{C.RESET}")
     print(f"  {C.DIM}{len(summary_rows)} domain(s){C.RESET}\n")
@@ -2121,6 +2171,9 @@ def do_ipv6(domain, resolver):
         mx_answers = resolver.resolve(domain, "MX")
         mx_hosts = [(r.preference, str(r.exchange).rstrip(".")) for r in mx_answers]
         for prio, host in sorted(mx_hosts):
+            if not host:
+                print(f"  {info(NULL_MX_NOTE)}")
+                continue
             try:
                 mx6 = resolver.resolve(host, "AAAA")
                 ipv6s = [str(r) for r in mx6]
@@ -2649,6 +2702,11 @@ def main():
     if invalid:
         print(f"{C.YELLOW}Warning: unknown record types ignored: {', '.join(invalid)}{C.RESET}")
         types = [t for t in types if t in ALL_TYPES]
+        # Querying nothing would print an empty report and still say "Done",
+        # which reads exactly like a domain with no records at all.
+        if not types:
+            print(f"{C.RED}Error: no valid record types left in -r{C.RESET}")
+            sys.exit(1)
 
     resolver = build_resolver(args.resolver, args.timeout)
     # --resolver may be a hostname; build_resolver has already turned it into

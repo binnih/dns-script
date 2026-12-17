@@ -130,9 +130,10 @@ python3 dns_lookup.py example.com -r A MX TXT
 Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colour-coded: green (>90 days), yellow (<90), red (<30). Requires `python-whois`.
 
 ### Mail audit (`--mail-audit`)
-**SPF** — detects `+all` / `~all` / `-all`, lists includes, warns if lookup count exceeds the RFC limit of 10.  
+**SPF** — detects `+all` / `~all` / `-all`, lists includes, warns if lookup count exceeds the RFC limit of 10. A record with no `all` but a `redirect=` is complete, not broken (RFC 7208 §6.1) — `sap.com`, `web.de` and `gmx.net` all publish one.  
 **DMARC** — reports policy (`none`/`quarantine`/`reject`), `pct=` coverage, missing `rua=`.  
 **DKIM** — detects the mail provider from MX/SPF and probes its known selectors first, then 52 common ones plus year-named selectors (`2026`, `dkim2026` and the two years before). Flags revoked keys (empty `p=`), collapses a `*._domainkey` wildcard (spotted by probing a made-up selector) into one line instead of one hit per selector, and selectors whose CNAME is published but resolves to nothing — in Microsoft 365 that normally means the `selector1`/`selector2` CNAMEs were created but DKIM signing was never enabled for the domain. Selectors cannot be enumerated via DNS, so when none matches it asks whether `_domainkey.<domain>` exists at all (RFC 8020). NOERROR means keys are published under a selector it could not guess, shown as `unguessed` in the summary table. NXDOMAIN is reported as "probably nothing published" but stays inconclusive, because some DNS hosts (AWS Route 53, for one) answer NXDOMAIN there even when selectors exist. A random sibling name is queried as a control, so wildcards and servers that answer NOERROR for everything do not produce a false "present".  
+`--mail-audit` probes all 58 selectors. The `--summary` table stops after the 25 most likely ones, because guessing the whole list costs about 60 DNS queries per domain and a few hundred domains then hammer the resolver hard enough to be rate-limited — which shows up as `?` and reads as the domain's fault. `?` already means "unknown", so pass `--mail-audit` or `--dkim-selector` when you need certainty for one domain.  
 **Deliverability score** — combined 0–3 rating (Poor / Weak / Fair / Good).
 
 ### Email header analyser (`--mail-headers`)
@@ -157,7 +158,7 @@ Checks the domain's A record IPs in parallel against 4 lists: Spamhaus ZEN (whic
 Identifies provider from NS, A, and CNAME patterns. Covers Cloudflare, AWS CloudFront, Azure, Fastly, Akamai, Google Cloud, Vercel, Netlify, GitHub Pages, Bunny CDN, and Sucuri.
 
 ### MX port check (`--mx-ports`)
-Resolves each MX host and tests ports 25 (SMTP), 465 (SMTPS), and 587 (Submission) for connectivity.
+Resolves each MX host and tests ports 25 (SMTP), 465 (SMTPS), and 587 (Submission) for connectivity. A null MX (a single target of `.`, RFC 7505) is reported as a deliberate "this domain accepts no mail", not as a host that failed to resolve.
 
 ### Port scan (`--portscan`)
 Tests 20 common ports on each A record IP: 21/FTP, 22/SSH, 25/SMTP, 53/DNS, 80/HTTP, 443/HTTPS, 3306/MySQL, 3389/RDP, 5432/PostgreSQL, 6379/Redis, and more. Flags sensitive ports that are open.
@@ -280,7 +281,8 @@ python3 dns_lookup.py --init-config
 python3 -m unittest discover
 ```
 
-Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
+162 tests, run on every push and pull request by `.github/workflows/tests.yml`
+against Python 3.9, 3.11 and 3.13. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
 parsing and the DMARC parent fallback, RBL responses, CDN ranges, AXFR and
 SSL verdicts, redirects, email headers, wildcard handling, watch diffs, the
 summary columns, config handling and IDN names. DNS and network calls are

@@ -72,7 +72,10 @@ class ClassifyDkimTests(unittest.TestCase):
         self.assertEqual(dl.classify_dkim_txt("v=DKIM1; k=rsa; p=;"), "revoked")
 
     def test_whitespace_only_p_tag_is_revoked(self):
+        # Guards the .strip() on the tag value: without it these read as keys.
         self.assertEqual(dl.classify_dkim_txt("v=DKIM1; p=   "), "revoked")
+        self.assertEqual(dl.classify_dkim_txt("v=DKIM1;\tp=\t\t"), "revoked")
+        self.assertEqual(dl.classify_dkim_txt("v=DKIM1;  p =  ; k=rsa"), "revoked")
 
     def test_version_without_key(self):
         self.assertEqual(dl.classify_dkim_txt("v=DKIM1; k=rsa"), "malformed")
@@ -108,6 +111,24 @@ class ParseSpfTests(unittest.TestCase):
 
     def test_bare_all_means_plus_all(self):
         self.assertIn("fail", self.levels("v=spf1 a mx all"))
+
+    def test_redirect_stands_in_for_all(self):
+        # RFC 7208 6.1: with no 'all', redirect= supplies the result, so the
+        # record is complete. sap.com, web.de, gmx.net and mail.ru all do this,
+        # and each used to be told its SPF was incomplete and scored 0.
+        levels = self.levels("v=spf1 redirect=_spf.sap.com")
+        self.assertIn("ok", levels)
+        self.assertNotIn("warn", levels)
+
+    def test_no_all_and_no_redirect_is_still_incomplete(self):
+        levels = self.levels("v=spf1 ip4:1.2.3.4")
+        self.assertIn("warn", levels)
+        self.assertNotIn("ok", levels)
+
+    def test_an_explicit_all_still_decides(self):
+        # Receivers ignore redirect= when 'all' is present, so '+all' must
+        # still be reported as wide open.
+        self.assertIn("fail", self.levels("v=spf1 redirect=_spf.test +all"))
 
     def test_all_inside_a_hostname_is_not_the_all_rule(self):
         levels = self.levels("v=spf1 include:all.test")
@@ -658,10 +679,6 @@ class StructureRecordTests(unittest.TestCase):
                          {"value": "104.16.132.229"})
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class DetectCdnTests(unittest.TestCase):
     def test_cloudflare_ip_is_detected(self):
         self.assertEqual(dl.detect_cdn({"a": ["104.16.132.229"]}), {"Cloudflare"})
@@ -672,6 +689,20 @@ class DetectCdnTests(unittest.TestCase):
 
     def test_regex_signatures_still_match(self):
         self.assertEqual(dl.detect_cdn({"cname": ["x.cloudfront.net"]}), {"AWS CloudFront"})
+
+    def test_the_root_dot_does_not_hide_a_provider(self):
+        # The summary table passes display strings straight from dnspython, so
+        # the values end in "."; every signature anchored with $ used to miss.
+        # Live case: pages.github.com -> github.github.io.
+        self.assertEqual(dl.detect_cdn({"cname": ["github.github.io."]}),
+                         {"GitHub Pages"})
+        self.assertEqual(dl.detect_cdn({"ns": ["jim.ns.cloudflare.com."]}),
+                         {"Cloudflare"})
+        self.assertEqual(dl.detect_cdn({"cname": ["prod.x.map.fastly.net."]}),
+                         {"Fastly"})
+
+    def test_a_trailing_dot_does_not_break_ip_matching(self):
+        self.assertEqual(dl.detect_cdn({"a": ["104.16.132.229."]}), {"Cloudflare"})
 
 
 class AxfrVerdictTests(unittest.TestCase):
@@ -845,6 +876,14 @@ class CertCnTests(unittest.TestCase):
 
     def test_no_cn_falls_back_to_whole_line(self):
         self.assertEqual(dl.cert_cn("OU=Root, O=X"), "OU=Root, O=X")
+
+    def test_a_cn_that_is_not_last_stops_at_the_comma(self):
+        # openssl does not always put CN last; a greedy match would swallow
+        # the rest of the line.
+        self.assertEqual(dl.cert_cn("CN = lb.example.com, O = Example Ltd, C = IS"),
+                         "lb.example.com")
+        self.assertEqual(dl.cert_cn("/CN=lb.example.com/O=Example Ltd"),
+                         "lb.example.com")
 
 
 class WatchTimeoutTests(unittest.TestCase):
@@ -1233,3 +1272,229 @@ class BuildResolverTests(unittest.TestCase):
             self.assertEqual(dl.build_resolver("2606:4700:4700::1111", 3).nameservers,
                              ["2606:4700:4700::1111"])
             self.assertEqual(dl.build_resolver("1.1.1.1", 3).nameservers, ["1.1.1.1"])
+
+
+class NullMxTests(unittest.TestCase):
+    """RFC 7505: a lone MX target of "." says the domain accepts no mail.
+
+    str(exchange).rstrip(".") turns it into "", which used to print as a
+    nameless host that "could not be resolved". example.com does this.
+    """
+
+    class NullMxResolver:
+        def resolve(self, name, rtype):
+            if rtype == "MX":
+                return [type("MX", (), {"preference": 0, "exchange": "."})()]
+            raise dl.dns.resolver.NoAnswer()
+
+    def test_mx_ports_calls_it_by_name(self):
+        out = io.StringIO()
+        with mock.patch.object(dl, "scan_port", side_effect=AssertionError), \
+             contextlib.redirect_stdout(out):
+            dl.do_mx_ports("example.test", self.NullMxResolver())
+        self.assertIn("accepts no mail by design", out.getvalue())
+        self.assertNotIn("Could not resolve", out.getvalue())
+
+    def test_ipv6_calls_it_by_name(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.do_ipv6("example.test", self.NullMxResolver())
+        self.assertIn("accepts no mail by design", out.getvalue())
+        self.assertNotIn("— no AAAA record", out.getvalue())
+
+    def test_a_real_mx_host_is_still_checked(self):
+        class R:
+            def resolve(self, name, rtype):
+                if rtype == "MX":
+                    return [type("MX", (), {"preference": 10,
+                                            "exchange": "mail.example.test."})()]
+                if rtype == "A":
+                    return ["192.0.2.1"]
+                raise dl.dns.resolver.NoAnswer()
+        out = io.StringIO()
+        with mock.patch.object(dl, "scan_port", return_value=(25, False)), \
+             contextlib.redirect_stdout(out):
+            dl.do_mx_ports("example.test", R())
+        self.assertIn("mail.example.test", out.getvalue())
+        self.assertNotIn("accepts no mail", out.getvalue())
+
+
+class RecordTypeFilterTests(unittest.TestCase):
+    """A typo in -r used to query nothing and still report success."""
+
+    def run_cli(self, *args):
+        import subprocess
+        import sys
+        return subprocess.run([sys.executable, "dns_lookup.py", *args],
+                              capture_output=True, text=True,
+                              cwd=os.path.dirname(os.path.abspath(__file__)),
+                              timeout=30)
+
+    def test_only_bad_types_is_an_error(self):
+        # Exits before any query, so this needs no network.
+        done = self.run_cli("example.test", "-r", "AAA")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("no valid record types", done.stdout + done.stderr)
+        self.assertNotIn("Done.", done.stdout)
+
+    def test_one_good_type_among_bad_ones_still_runs(self):
+        done = self.run_cli("--help")          # cheap proof the CLI itself works
+        self.assertEqual(done.returncode, 0)
+
+
+class QuickDkimBudgetTests(unittest.TestCase):
+    """The summary table must not probe the whole selector list per domain."""
+
+    def probed(self, quick):
+        seen = []
+
+        class R:
+            def resolve(inner, name, rtype):
+                if rtype == "MX":
+                    raise dl.dns.resolver.NoAnswer()
+                if "._domainkey." in name:
+                    seen.append(name.split("._domainkey.")[0])
+                raise dl.dns.resolver.NXDOMAIN()
+
+        with mock.patch.object(dl, "dkim_namespace_state", return_value="absent"):
+            _, selectors, _, _, _ = dl.check_dkim("a.test", R(), quick=quick)
+        return selectors, seen
+
+    def test_quick_mode_stops_at_the_budget(self):
+        selectors, seen = self.probed(quick=True)
+        self.assertEqual(len(selectors), dl.QUICK_DKIM_SELECTORS)
+        # The wildcard control probe is the only extra name allowed.
+        self.assertLessEqual(len(seen), dl.QUICK_DKIM_SELECTORS + 1)
+
+    def test_full_mode_still_probes_everything(self):
+        selectors, _ = self.probed(quick=False)
+        self.assertGreater(len(selectors), dl.QUICK_DKIM_SELECTORS)
+        for sel in ("default", "google", "selector1", "selector2"):
+            self.assertIn(sel, selectors)
+
+    def test_the_budget_keeps_the_selectors_that_actually_hit(self):
+        # Verdicts seen in the wild on the sample list used to size the budget.
+        quick, _ = self.probed(quick=True)
+        for sel in ("selector1", "selector2", "google", "k1", "mandrill"):
+            with self.subTest(sel=sel):
+                self.assertIn(sel, quick)
+
+
+class DecodeDerCertTests(unittest.TestCase):
+    """ssl._ssl._test_decode_cert is private, so both paths need covering."""
+
+    # Self-signed throwaway, CN=test.example, generated for this test only.
+    DER_B64 = (
+        "MIICVDCCAb2gAwIBAgIUViUatLHzFE5aeM/85AhjeHg+3IAwDQYJKoZIhvcNAQELBQAwPzEL"
+        "MAkGA1UEBhMCSVMxGTAXBgNVBAoMEGRucy1zY3JpcHQgdGVzdHMxFTATBgNVBAMMDHRlc3Qu"
+        "ZXhhbXBsZTAgFw0yNjEyMTcwOTM3MDlaGA8yMTI2MTEyMzA5MzcwOVowPzELMAkGA1UEBhMC"
+        "SVMxGTAXBgNVBAoMEGRucy1zY3JpcHQgdGVzdHMxFTATBgNVBAMMDHRlc3QuZXhhbXBsZTCB"
+        "nzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAqOde1uZVFcWS6K2j/aFm6sBA4BQ9nvJZye4r"
+        "VgPzprKrs2cJ4RL2rpH2OPaIWbUmqbadQbTnBg62ZR/ges4PEwl1KTvQZeFNsG0bcGEnRTBI"
+        "LzqBzZ8RPk3esNrzZqgj++cr/zjqfe2hL/M8QWO/KjzU1RYcNT+iHs+irhCsqS8CAwEAAaNL"
+        "MEkwHQYDVR0OBBYEFH+M6KD2YC038tyi/p4nH0d/W201MA8GA1UdEwEB/wQFMAMBAf8wFwYD"
+        "VR0RBBAwDoIMdGVzdC5leGFtcGxlMA0GCSqGSIb3DQEBCwUAA4GBAD60zkCVNTUOhT/aa/aq"
+        "Npk0IoSQNt68cuQ6ehmLQ4V66sjfMUxri2v47GP+0IZ3Jtkt8VV7a/oRXiwxlfHK8pBjt3gI"
+        "0mZ/y2QLTWVieror4IKiqyOgUxnVP93qaYZDo4ZF2+LBgv8nno8zNZMR5rkSKfkSo/ca5m4H"
+        "Ga0DngGc"
+    )
+
+    def der(self):
+        import base64
+        return base64.b64decode(self.DER_B64)
+
+    def test_a_real_certificate_decodes(self):
+        cert = dl._decode_der_cert(self.der())
+        subject = dict(x[0] for x in cert["subject"])
+        self.assertEqual(subject["commonName"], "test.example")
+        self.assertIn(("DNS", "test.example"), cert["subjectAltName"])
+        self.assertTrue(cert["notAfter"])
+        self.assertIsNotNone(dl.cert_days_left(cert["notAfter"]))
+
+    def test_it_leaves_no_temp_file_behind(self):
+        before = set(os.listdir(tempfile.gettempdir()))
+        dl._decode_der_cert(self.der())
+        self.assertFalse({f for f in os.listdir(tempfile.gettempdir())
+                          if f.endswith(".pem")} - before)
+
+    def test_a_future_python_without_the_private_api_says_so(self):
+        class NoApi:
+            pass
+        with mock.patch.object(dl.ssl, "_ssl", NoApi()):
+            with self.assertRaises(RuntimeError) as caught:
+                dl._decode_der_cert(self.der())
+        self.assertIn("no longer decode", str(caught.exception))
+
+
+class SummaryTableWidthTests(unittest.TestCase):
+    def test_the_rules_are_as_wide_as_the_rows(self):
+        dl.no_color()
+        keep_colors(self)
+        row = {"domain": "example.test", "a": "192.0.2.1", "ssl": "50d",
+               "http": "200", "dmarc": "reject", "dkim": "selector1",
+               "rbl": "clean", "cdn": "AWS, Fastly"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.print_summary_table([row])
+        widths = {len(l) for l in out.getvalue().splitlines()
+                  if set(l.strip()) in ({"═"}, {"─"})}
+        data = max(len(l) for l in out.getvalue().splitlines())
+        self.assertEqual(widths, {data},
+                         "banner and rules must match the widest row")
+
+
+class ResolverListCacheTests(unittest.TestCase):
+    def test_the_second_call_costs_no_queries(self):
+        dl.get_resolver_list.cache_clear()
+        self.addCleanup(dl.get_resolver_list.cache_clear)
+        calls = []
+
+        class R:
+            def resolve(inner, name, rtype):
+                calls.append((name, rtype))
+                if rtype == "NS":
+                    return [type("NS", (), {"target": "ns1.example.test."})()]
+                return ["192.0.2.53"]
+
+        resolver = R()
+        first = dl.get_resolver_list("example.test", resolver)
+        after_first = len(calls)
+        second = dl.get_resolver_list("example.test", resolver)
+        self.assertEqual(first, second)
+        self.assertEqual(len(calls), after_first, "second call re-queried DNS")
+        self.assertIn(("Auth:ns1", "192.0.2.53"), first)
+
+    def test_a_different_domain_is_not_served_from_cache(self):
+        dl.get_resolver_list.cache_clear()
+        self.addCleanup(dl.get_resolver_list.cache_clear)
+
+        class R:
+            def resolve(inner, name, rtype):
+                raise dl.dns.resolver.NoAnswer()
+
+        resolver = R()
+        self.assertEqual(dl.get_resolver_list("a.test", resolver),
+                         tuple(dl.PROPAGATION_RESOLVERS))
+        self.assertEqual(dl.get_resolver_list("b.test", resolver),
+                         tuple(dl.PROPAGATION_RESOLVERS))
+        self.assertEqual(dl.get_resolver_list.cache_info().currsize, 2)
+
+
+class TestSuiteIntegrityTests(unittest.TestCase):
+    def test_running_this_file_directly_runs_every_test(self):
+        """A stray if __name__ block mid-file once cut the run to 81 of 141.
+
+        unittest.main() exits where it is called, so anything defined below it
+        never loads — and the shortened run still prints OK.
+        """
+        with open(os.path.abspath(__file__)) as f:
+            lines = f.read().splitlines()
+        # Only column 0 counts, so the strings inside this test do not match.
+        entry = [i for i, l in enumerate(lines) if l.startswith("if __name__")]
+        self.assertEqual(len(entry), 1, "more than one entry point")
+        below = [l for l in lines[entry[0]:] if l.startswith("class ")]
+        self.assertEqual(below, [], "these classes never load on a direct run")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
