@@ -1530,14 +1530,13 @@ def ptr_names(ip, resolver):
 
 
 def apex_context(domain, resolver, timeout=8):
-    """What the subdomains are compared against: the apex's IPs, providers and cert org."""
+    """What the subdomains are compared against: the apex's IPs and cert org."""
     ips = resolve_ips(domain, resolver) + resolve_ips(domain, resolver, "AAAA")
     try:
         org = cert_org(ssl_get_cert(domain, timeout, verify=False)[0])
     except Exception:
         org = None
-    return {"domain": domain, "ips": set(ips), "org": org,
-            "cdn": detect_cdn({"ns": resolve_ns(domain, resolver), "a": ips})}
+    return {"domain": domain, "ips": set(ips), "org": org}
 
 
 def verify_host(fqdn, records, apex, resolver, timeout=8):
@@ -1558,13 +1557,13 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         return "DANGLING", f"CNAME → {cnames[0]} does not resolve (takeover risk)"
     if not ips:
         return "DEAD", "no A/AAAA address"
-    private = [ip for ip in ips if ipaddress.ip_address(ip).is_private]
+    private = [ip for ip in ips if not ipaddress.ip_address(ip).is_global]
     if private:
-        # Not probed: connecting would reach into the network this runs from.
+        # Not probed directly: connecting would reach into the network this runs from.
         return "INTERNAL", f"private address {private[0]} in public DNS"
 
     final, code, chain, _ = http_check_one(f"https://{fqdn}", timeout)
-    start = f"https://{fqdn}"
+    https_code, start = code, f"https://{fqdn}"
     if code is None:
         start = f"http://{fqdn}"
         final, code, chain, _ = http_check_one(start, timeout)
@@ -1575,15 +1574,16 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         return "DANGLING", f"CNAME → {cnames[0]} shows the provider's unclaimed page (takeover risk)"
 
     owned = []
-    try:
-        # verify=True checks the chain and the name, so success means a CA
-        # saw someone prove control of this exact name.
-        cert, _ = ssl_get_cert(fqdn, timeout, verify=True)
-        org = cert_org(cert)
-        same = f", same organisation as {domain} ({org})" if org and org == apex["org"] else ""
-        owned.append(f"trusted certificate{same}")
-    except Exception:
-        pass
+    if https_code is not None:  # no HTTPS answer: skip waiting out a second timeout
+        try:
+            # verify=True checks the chain and the name, so success means a CA
+            # saw someone prove control of this exact name.
+            cert, _ = ssl_get_cert(fqdn, timeout, verify=True)
+            org = cert_org(cert)
+            same = f", same organisation as {domain} ({org})" if org and org == apex["org"] else ""
+            owned.append(f"trusted certificate{same}")
+        except Exception:
+            pass
     if code is not None and len(chain) > 1:
         host = (urlparse(final).hostname or "").lower()
         if host != fqdn and under(host, domain):
@@ -1598,9 +1598,6 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         likely.append(f"same IP as {domain}")
     elif any(same_net(ip, apex["ips"]) for ip in ips):
         likely.append(f"same network as {domain}")
-    shared = detect_cdn({"a": ips, "cname": cnames}) & apex["cdn"]
-    if shared:
-        likely.append(f"same provider ({', '.join(sorted(shared))})")
     if any(under(p, domain) for ip in ips for p in ptr_names(ip, resolver)):
         likely.append(f"reverse DNS under {domain}")
     if likely:

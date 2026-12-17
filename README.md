@@ -150,9 +150,9 @@ Needs a working zone transfer, so run it from a host your nameservers allow AXFR
 |---|---|
 | `DANGLING` | CNAME target does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly, Zendesk). **Subdomain takeover risk.** |
 | `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner |
-| `INTERNAL` | Points to a private IP — leaks internal addressing. Not probed. |
+| `INTERNAL` | Points to a non-public IP (private, loopback, CGNAT…) — leaks internal addressing. Not probed directly, though the web check uses the system resolver and follows redirects, so split-horizon DNS can still reach internal hosts. |
 | `DEAD` | No address, or nothing answers on 80/443 (may be a non-web service) |
-| `LIKELY` | Same IP, /24 (/48 for IPv6), CDN/provider, or reverse DNS as the apex |
+| `LIKELY` | Same IP, /24 (/48 for IPv6), or reverse DNS under the domain as the apex |
 | `OWNED` | A trusted certificate covers the exact name, or it redirects to the domain |
 
 A trusted certificate proves that whoever controls the name *today* got one issued. After a completed takeover that is the attacker, so read `OWNED` as "no problem found", not as proof. Like the other checks, it is skipped with `--json`.

@@ -1567,7 +1567,7 @@ class FakeVerifyResolver:
 
 
 class VerifyHostTests(unittest.TestCase):
-    APEX = {"domain": "example.test", "ips": {"93.184.216.1"}, "org": "Example Ltd", "cdn": set()}
+    APEX = {"domain": "example.test", "ips": {"93.184.216.1"}, "org": "Example Ltd"}
 
     def verify(self, records, resolver, http=(None, None, [], "refused"),
                cert=None, body=""):
@@ -1626,6 +1626,17 @@ class VerifyHostTests(unittest.TestCase):
         r = FakeVerifyResolver({("sub.example.test", "A"): ["93.184.216.77"]})
         self.assertEqual(self.verify({"A": ["93.184.216.77"]}, r)[0], "LIKELY")
 
+    def test_cgnat_address_is_internal(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["100.64.1.1"]})
+        self.assertEqual(self.verify({"A": ["100.64.1.1"]}, r)[0], "INTERNAL")
+
+    def test_no_https_answer_skips_the_certificate_check(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        with mock.patch.object(dl, "http_check_one", return_value=(None, None, [], "refused")), \
+             mock.patch.object(dl, "ssl_get_cert") as cert:
+            dl.verify_host("sub.example.test", {"A": ["8.8.4.4"]}, self.APEX, r)
+        cert.assert_not_called()
+
     def test_silent_foreign_host_is_dead(self):
         r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
         self.assertEqual(self.verify({"A": ["8.8.4.4"]}, r)[0], "DEAD")
@@ -1637,6 +1648,29 @@ class VerifySubdomainsReportTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             dl.do_verify_subdomains("example.test", None, None)
         self.assertIn("Needs a zone transfer", out.getvalue())
+
+    def run_main(self, *flags):
+        keep_colors(self)
+        zone = object()
+        with mock.patch.object(dl.sys, "argv", ["dns_lookup.py", "x.test", *flags]), \
+             mock.patch.object(dl, "load_config", return_value=configparser.ConfigParser()), \
+             mock.patch.object(dl, "build_resolver"), \
+             mock.patch.object(dl, "query_domain", return_value={}), \
+             mock.patch.object(dl, "do_axfr", return_value=zone) as axfr, \
+             mock.patch.object(dl, "do_verify_subdomains") as verify, \
+             contextlib.redirect_stdout(io.StringIO()):
+            dl.main()
+        return zone, axfr, verify
+
+    def test_flag_alone_runs_the_transfer_and_passes_on_the_zone(self):
+        zone, axfr, verify = self.run_main("--verify-subdomains")
+        axfr.assert_called_once()
+        self.assertIs(verify.call_args.args[1], zone)
+
+    def test_with_axfr_the_transfer_runs_once(self):
+        _, axfr, verify = self.run_main("--verify-subdomains", "--axfr")
+        axfr.assert_called_once()
+        verify.assert_called_once()
 
     def test_axfr_hands_back_the_zone(self):
         zone = mock.Mock(nodes={})
