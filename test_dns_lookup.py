@@ -995,7 +995,8 @@ class DnssecTests(unittest.TestCase):
     """Verdicts of --dnssec, with the validating resolver faked."""
 
     def run_check(self, domain="example.test", rcode="NOERROR", cd_rcode="NOERROR",
-                  ad=True, zone="example.test", records=("DS", "DNSKEY")):
+                  ad=True, zone="example.test", records=("DS", "DNSKEY"),
+                  alg=13, digest=2, down=()):
         asked = []
 
         class CD:
@@ -1004,10 +1005,12 @@ class DnssecTests(unittest.TestCase):
                 if rtype not in records:
                     raise dl.dns.resolver.NoAnswer()
                 if rtype == "DS":
-                    return [mock.Mock(key_tag=1, algorithm=13, digest_type=2)]
-                return [mock.Mock(flags=257), mock.Mock(flags=256)]
+                    return [mock.Mock(key_tag=1, algorithm=alg, digest_type=digest)]
+                return [mock.Mock(flags=257, algorithm=alg), mock.Mock(flags=256, algorithm=alg)]
 
         def query(name, ns, timeout, cd=False):
+            if ns in down:
+                raise OSError("blocked")
             resp = dl.dns.message.make_response(dl.dns.message.make_query(name, "A"))
             resp.set_rcode(dl.dns.rcode.from_text(cd_rcode if cd else rcode))
             if ad:
@@ -1019,7 +1022,7 @@ class DnssecTests(unittest.TestCase):
              mock.patch.object(dl, "dnssec_resolver", return_value=CD()), \
              mock.patch.object(dl.dns.resolver, "zone_for_name", return_value=zone + "."), \
              contextlib.redirect_stdout(out):
-            dl.do_dnssec(domain, mock.Mock(lifetime=1))
+            dl.do_dnssec(domain, mock.Mock(lifetime=1, nameservers=["10.0.0.1"]))
         return out.getvalue(), asked
 
     def test_validated_zone(self):
@@ -1048,6 +1051,21 @@ class DnssecTests(unittest.TestCase):
         self.assertIn("is not signed", out)
         self.assertNotIn("✘", out)
 
+    def test_sha1_algorithm_and_digest_are_flagged(self):
+        out, _ = self.run_check(alg=5, digest=1)
+        self.assertIn("algorithm RSASHA1 (5)", out)
+        self.assertIn("DS digest SHA-1 (1)", out)
+        self.assertNotIn("Outdated", self.run_check()[0])
+
+    def test_blocked_google_falls_back_to_system_resolver(self):
+        out, _ = self.run_check(down={"8.8.8.8"})
+        self.assertIn("Using the system resolver 10.0.0.1", out)
+        self.assertIn("validated by 10.0.0.1", out)
+
+    def test_nobody_answering_stops(self):
+        out, _ = self.run_check(down={"8.8.8.8", "10.0.0.1"})
+        self.assertIn("No resolver answered", out)
+
     def test_ds_without_dnskey_is_broken(self):
         self.assertIn("BROKEN: the parent has a DS", self.run_check(records=("DS",))[0])
 
@@ -1062,7 +1080,7 @@ class DnssecTests(unittest.TestCase):
             with mock.patch.object(dl, "dnssec_resolver", return_value=mock.Mock(resolve=lambda n, t: [mock.Mock(key_tag=1, algorithm=13, digest_type=2, flags=257)])), \
                  mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."), \
                  contextlib.redirect_stdout(out):
-                dl.do_dnssec("example.test", mock.Mock(lifetime=1))
+                dl.do_dnssec("example.test", mock.Mock(lifetime=1, nameservers=["10.0.0.1"]))
         self.assertIn("RRSIG  covers A  alg=13  expires 2030-01-01", out.getvalue())
 
 

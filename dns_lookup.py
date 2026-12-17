@@ -2385,6 +2385,12 @@ def dnssec_query(name, ns, timeout, cd=False):
     return resp
 
 
+# RFC 8624: algorithms and DS digests that must not or should not be used.
+WEAK_DNSSEC_ALGS = {1: "RSAMD5", 3: "DSA", 5: "RSASHA1", 6: "DSA-NSEC3-SHA1",
+                    7: "RSASHA1-NSEC3-SHA1", 12: "ECC-GOST"}
+WEAK_DS_DIGESTS = {1: "SHA-1", 3: "GOST"}
+
+
 def do_dnssec(domain, resolver, ad_server=None):
     print_section_header("DNSSEC VALIDATION", C.MAGENTA)
 
@@ -2392,13 +2398,22 @@ def do_dnssec(domain, resolver, ad_server=None):
     # validates. Honour --resolver when the user named one, since then they
     # are testing that resolver; otherwise ask a known validating one,
     # because many system and corporate resolvers do not validate.
-    ns = ad_server or "8.8.8.8"
+    # When 8.8.8.8 is blocked, fall back to the system resolver.
+    servers = [ad_server] if ad_server else ["8.8.8.8"] + [
+        str(n) for n in resolver.nameservers[:1] if str(n) != "8.8.8.8"]
     timeout = resolver.lifetime
-    try:
-        resp = dnssec_query(domain, ns, timeout)
-    except Exception as e:
-        print(f"  {fail(f'{ns} did not answer: {e} — try another --resolver')}")
+    resp = None
+    for ns in servers:
+        try:
+            resp = dnssec_query(domain, ns, timeout)
+            break
+        except Exception as e:
+            print(f"  {warn(f'{ns} did not answer: {e}')}")
+    if resp is None:
+        print(f"  {fail('No resolver answered — try another --resolver')}")
         return
+    if ns != servers[0]:
+        print(f"  {info(f'Using the system resolver {ns} — it may not validate DNSSEC')}")
     if resp.rcode() == dns.rcode.NXDOMAIN:
         print(f"  {fail(f'{domain} does not exist (NXDOMAIN)')}")
         return
@@ -2413,10 +2428,13 @@ def do_dnssec(domain, resolver, ad_server=None):
         print(f"  {C.DIM}  {domain} is inside zone {zone} — checking the zone's keys{C.RESET}")
 
     ds_found = dnskey_found = False
+    weak = set()
     try:
         for r in cd.resolve(zone, "DS"):
             ds_found = True
             print(f"  {C.DIM}  DS     tag={r.key_tag}  alg={r.algorithm}  digest_type={r.digest_type}{C.RESET}")
+            if r.digest_type in WEAK_DS_DIGESTS:
+                weak.add(f"DS digest {WEAK_DS_DIGESTS[r.digest_type]} ({r.digest_type})")
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         pass
     except Exception as e:
@@ -2425,12 +2443,16 @@ def do_dnssec(domain, resolver, ad_server=None):
         keys = cd.resolve(zone, "DNSKEY")
         dnskey_found = True
         ksks = sum(1 for r in keys if r.flags & 0x0001)  # SEP bit = KSK
-        print(f"  {C.DIM}  DNSKEY {ksks} KSK, {len(keys) - ksks} ZSK{C.RESET}")
+        algs = sorted({int(r.algorithm) for r in keys})
+        print(f"  {C.DIM}  DNSKEY {ksks} KSK, {len(keys) - ksks} ZSK  alg={','.join(map(str, algs))}{C.RESET}")
+        weak |= {f"algorithm {WEAK_DNSSEC_ALGS[a]} ({a})" for a in algs if a in WEAK_DNSSEC_ALGS}
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         pass
     except Exception as e:
         print(f"  {info(f'DNSKEY lookup failed: {e}')}")
 
+    if weak:
+        print(f"  {warn('Outdated crypto (RFC 8624): ' + ', '.join(sorted(weak)) + ' — move to algorithm 13 and SHA-256 digests')}")
     if not ds_found and not dnskey_found:
         print(f"  {warn(f'{zone} is not signed — DNSSEC is not in use (optional; it guards against forged answers)')}")
         return
