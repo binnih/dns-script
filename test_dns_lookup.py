@@ -22,6 +22,12 @@ from unittest import mock
 import dns_lookup as dl
 
 
+def keep_colors(test):
+    """main() turns colours off when stdout is not a terminal; undo that after."""
+    saved = {k: v for k, v in vars(dl.C).items() if not k.startswith("_")}
+    test.addCleanup(lambda: [setattr(dl.C, k, v) for k, v in saved.items()])
+
+
 class FakeTXT:
     """Stands in for dnspython's TXT rdata, which exposes .strings as bytes."""
 
@@ -1040,6 +1046,7 @@ class SummaryDmarcStateTests(unittest.TestCase):
 
 class BrokenConfigTests(unittest.TestCase):
     def run_main(self, text):
+        keep_colors(self)
         with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
             f.write(text)
         err = io.StringIO()
@@ -1085,6 +1092,7 @@ class SummaryMissingTypesTests(unittest.TestCase):
 
 class NoDomainHelpTests(unittest.TestCase):
     def run_main(self, argv):
+        keep_colors(self)
         out = io.StringIO()
         with mock.patch.object(dl.sys, "argv", ["dns_lookup.py"] + argv), \
              mock.patch.object(dl, "load_config", return_value=configparser.ConfigParser()), \
@@ -1175,3 +1183,53 @@ class SummarySslTests(unittest.TestCase):
 
     def test_untrusted_but_valid_dates(self):
         self.assertEqual(self.ssl_cell("Jan  1 00:00:00 2099 GMT"), "untrusted")
+
+
+class PositiveArgTests(unittest.TestCase):
+    def parse(self, argv):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            dl.build_parser().parse_args(argv)
+        return err.getvalue()
+
+    def test_negative_watch_is_rejected(self):
+        self.assertIn("must be greater than 0", self.parse(["x.test", "--watch", "-5"]))
+
+    def test_zero_timeout_is_rejected(self):
+        self.assertIn("must be greater than 0", self.parse(["x.test", "--timeout", "0"]))
+
+    def test_positive_values_pass(self):
+        a = dl.build_parser().parse_args(["x.test", "--watch", "30", "--timeout", "2.5"])
+        self.assertEqual((a.watch, a.timeout), (30, 2.5))
+
+
+class PipedColourTests(unittest.TestCase):
+    def test_no_escape_codes_when_stdout_is_not_a_terminal(self):
+        keep_colors(self)
+        out = io.StringIO()  # isatty() is False, like a pipe or "> file"
+        with mock.patch.object(dl.sys, "argv", ["dns_lookup.py", "example.test", "-r", "A"]), \
+             mock.patch.object(dl, "load_config", return_value=configparser.ConfigParser()), \
+             mock.patch.object(dl, "query_domain", return_value={"A": {"status": "noanswer"}}), \
+             contextlib.redirect_stdout(out):
+            dl.main()
+        self.assertNotIn("\033[", out.getvalue())
+
+
+class MxNoRecordsTests(unittest.TestCase):
+    def test_no_mx_is_info_not_failure(self):
+        class R:
+            def resolve(self, name, rtype):
+                raise dl.dns.resolver.NoAnswer()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.do_mx_ports("example.test", R())
+        self.assertIn("receives no mail", out.getvalue())
+        self.assertNotIn("Could not get MX", out.getvalue())
+
+
+class BuildResolverTests(unittest.TestCase):
+    def test_ip_literal_is_used_without_a_lookup(self):
+        with mock.patch.object(dl.socket, "getaddrinfo", side_effect=AssertionError):
+            self.assertEqual(dl.build_resolver("2606:4700:4700::1111", 3).nameservers,
+                             ["2606:4700:4700::1111"])
+            self.assertEqual(dl.build_resolver("1.1.1.1", 3).nameservers, ["1.1.1.1"])

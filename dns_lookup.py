@@ -1297,6 +1297,9 @@ def do_mx_ports(domain, resolver):
     try:
         answers = resolver.resolve(domain, "MX")
         mx_hosts = sorted([(r.preference, str(r.exchange).rstrip(".")) for r in answers])
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+        print(f"  {info('No MX records — the domain receives no mail')}")
+        return
     except Exception as e:
         print(f"  {fail(f'Could not get MX records: {e}')}")
         return
@@ -1412,9 +1415,7 @@ def get_resolver_list(domain, resolver):
 # ── DNS timing ────────────────────────────────────────────────────────────────
 
 def time_query(label, ns_ip, domain, rtype, timeout):
-    r = dns.resolver.Resolver()
-    r.nameservers = [ns_ip]
-    r.lifetime = timeout
+    r = build_resolver(ns_ip, timeout)
     start = time.monotonic()
     try:
         r.resolve(domain, rtype)
@@ -1465,9 +1466,7 @@ def do_dns_timing(domain, resolver, timeout=5.0):
 # ── Propagation check ─────────────────────────────────────────────────────────
 
 def propagation_query(label, ns_ip, domain, rtype, timeout):
-    r = dns.resolver.Resolver()
-    r.nameservers = [ns_ip]
-    r.lifetime = timeout
+    r = build_resolver(ns_ip, timeout)
     try:
         answers = r.resolve(domain, rtype)
         vals = sorted(set(format_record(rtype, rd) for rd in answers))
@@ -2197,7 +2196,9 @@ def apply_config(args, cfg):
         # None means no --timeout was typed; main fills the default afterwards.
         if args.timeout is None and d.get("timeout"):
             try:
-                args.timeout = float(d.get("timeout"))
+                t = float(d.get("timeout"))
+                if t > 0:
+                    args.timeout = t
             except ValueError:
                 pass
 
@@ -2441,24 +2442,13 @@ def to_json(all_results):
 
 # ── Resolver builder ──────────────────────────────────────────────────────────
 
-def _is_ip_literal(addr):
-    """True if addr is a literal IPv4 or IPv6 address."""
-    for family in (socket.AF_INET, socket.AF_INET6):
-        try:
-            socket.inet_pton(family, addr)
-            return True
-        except OSError:
-            pass
-    return False
-
-
 def build_resolver(nameserver=None, timeout=5.0):
     r = dns.resolver.Resolver()
     r.lifetime = timeout
     if nameserver:
-        if _is_ip_literal(nameserver):
-            resolved_ip = nameserver
-        else:
+        try:
+            resolved_ip = str(ipaddress.ip_address(nameserver))
+        except ValueError:
             try:
                 # Resolve hostname to an IPv4 or IPv6 address
                 infos = socket.getaddrinfo(nameserver, 53, proto=socket.IPPROTO_UDP)
@@ -2471,6 +2461,16 @@ def build_resolver(nameserver=None, timeout=5.0):
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
+
+def positive(cast):
+    """argparse type: a number above 0 (--watch 0 meant "off", -5 crashed)."""
+    def check(text):
+        value = cast(text)
+        if value <= 0:
+            raise argparse.ArgumentTypeError(f"must be greater than 0, got {text}")
+        return value
+    return check
+
 
 def build_parser():
     p = argparse.ArgumentParser(
@@ -2500,7 +2500,7 @@ def build_parser():
     p.add_argument("-r", "--records",  nargs="+", metavar="TYPE", default=ALL_TYPES,
                    help=f"Record types to query (default: all)\nAvailable: {' '.join(ALL_TYPES)}")
     p.add_argument("--resolver",       help="DNS resolver IP or hostname (default: system)")
-    p.add_argument("--timeout",        type=float, default=None,
+    p.add_argument("--timeout",        type=positive(float), default=None,
                    help="Query timeout in seconds (default: 5)")
     p.add_argument("--hide-empty",     action="store_true",
                    help="Don't show record types with no data")
@@ -2548,7 +2548,7 @@ def build_parser():
                    help="Check reverse DNS consistency (PTR forward-confirmed)")
     p.add_argument("--ipv6",           action="store_true",
                    help="Check IPv6 readiness (AAAA, MX IPv6, PTR)")
-    p.add_argument("--watch",          type=int, metavar="SECONDS",
+    p.add_argument("--watch",          type=positive(int), metavar="SECONDS",
                    help="Re-query every N seconds and highlight changes")
     p.add_argument("--compare",         nargs=2, metavar=("DOMAIN_A", "DOMAIN_B"),
                    help="Compare DNS records of two domains side by side")
@@ -2619,7 +2619,8 @@ def main():
         create_default_config()
         sys.exit(0)
 
-    if args.no_color:
+    # Before Tee replaces stdout: --output still colours the screen copy.
+    if args.no_color or os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         no_color()
 
     tee = None
