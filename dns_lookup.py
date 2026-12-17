@@ -2619,7 +2619,9 @@ CAA_KNOWN_TAGS = {"issue", "issuewild", "iodef", "issuemail", "issuevmc",
 def find_caa(domain, resolver):
     """Climb from domain towards the root as a CA does (RFC 8659).
 
-    Returns (name, records) for the first name with CAA, or (None, []).
+    Returns (name, owner, records) for the first name with CAA, or
+    (None, None, []). owner is where the records live: name itself, or the
+    end of its CNAME chain, which the resolver follows as RFC 8659 asks.
     A lookup failure raises: CAs must refuse to issue then, so we must not
     guess past it.
     """
@@ -2630,8 +2632,11 @@ def find_caa(domain, resolver):
             answers = resolver.resolve(name, "CAA")
         except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
             continue
-        return name, [(r.flags, r.tag.decode().lower(), r.value.decode()) for r in answers]
-    return None, []
+        owner = str(answers.canonical_name).rstrip(".")
+        # A value that is not UTF-8 must not read as a failed lookup.
+        return name, owner, [(r.flags, r.tag.decode(errors="replace").lower(),
+                              r.value.decode(errors="replace")) for r in answers]
+    return None, None, []
 
 
 def caa_issuers(records, tag):
@@ -2643,7 +2648,7 @@ def caa_issuers(records, tag):
 def do_caa_check(domain, resolver):
     print_section_header("CAA — WHO MAY ISSUE CERTIFICATES", C.MAGENTA)
     try:
-        name, records = find_caa(domain, resolver)
+        name, owner, records = find_caa(domain, resolver)
     except Exception as e:
         print(f"  {fail(f'CAA lookup failed: {e} — CAs must refuse to issue until it works')}")
         return
@@ -2651,10 +2656,11 @@ def do_caa_check(domain, resolver):
     if not name:
         print(f"  {warn('No CAA record on this name or any parent — any CA may issue')}")
         return
+    via = f" (found on {owner} via CNAME — its owner controls this policy)" if owner.lower() != name.lower() else ""
     if name == domain.rstrip("."):
-        print(f"  {info(f'CAA set found on {name}')}")
+        print(f"  {info(f'CAA set for {name}{via}')}")
     else:
-        print(f"  {info(f'No CAA on {domain} — the set on parent {name} applies')}")
+        print(f"  {info(f'No CAA on {domain} — the set for parent {name} applies{via}')}")
     for flags, tag, value in records:
         print(f"  {C.DIM}  [flags {flags}]  {tag} = {value}{C.RESET}")
 

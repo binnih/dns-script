@@ -2056,26 +2056,32 @@ x.test.\t3600\tIN\tSOA\tns1.x.test. admin.x.test. 1 3600 600 86400 300
 class CaaTests(unittest.TestCase):
     """The CAA set a CA uses: the name's own, else the nearest parent's."""
 
-    def resolver(self, zone, broken=()):
+    def resolver(self, zone, broken=(), cnames=None):
+        cnames = cnames or {}
         def resolve(name, rtype):
             if name in broken:
                 raise dl.dns.resolver.LifetimeTimeout()
-            if name not in zone:
+            target = cnames.get(name, name)
+            if target not in zone:
                 raise dl.dns.resolver.NXDOMAIN()
-            return [mock.Mock(flags=f, tag=t.encode(), value=v.encode()) for f, t, v in zone[name]]
+            answers = mock.MagicMock(canonical_name=dl.dns.name.from_text(target))
+            answers.__iter__.return_value = [
+                mock.Mock(flags=f, tag=t.encode(), value=v if isinstance(v, bytes) else v.encode())
+                for f, t, v in zone[target]]
+            return answers
         return mock.Mock(resolve=resolve)
 
-    def run_check(self, zone, name="www.example.test", broken=()):
+    def run_check(self, zone, name="www.example.test", broken=(), cnames=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            dl.do_caa_check(name, self.resolver(zone, broken))
+            dl.do_caa_check(name, self.resolver(zone, broken, cnames))
         return out.getvalue()
 
     def test_parent_set_applies_to_subdomain(self):
         zone = {"example.test": [(0, "issue", "letsencrypt.org"), (0, "iodef", "mailto:sec@example.test")]}
-        self.assertEqual(dl.find_caa("a.www.example.test", self.resolver(zone))[0], "example.test")
+        self.assertEqual(dl.find_caa("a.www.example.test", self.resolver(zone))[:2], ("example.test", "example.test"))
         out = self.run_check(zone)
-        self.assertIn("the set on parent example.test applies", out)
+        self.assertIn("the set for parent example.test applies", out)
         self.assertIn("Certificates: letsencrypt.org", out)
         self.assertIn("Wildcards: same CAs", out)
         self.assertIn("mailto:sec@example.test", out)
@@ -2097,6 +2103,16 @@ class CaaTests(unittest.TestCase):
     def test_unknown_critical_tag_blocks_issuing(self):
         zone = {"example.test": [(128, "tbs", "x"), (0, "issue", "pki.goog")]}
         self.assertIn("Critical tag CAs do not know: tbs", self.run_check(zone))
+
+    def test_cname_names_where_the_records_live(self):
+        zone = {"shops.host.test": [(0, "issue", "pki.goog")]}
+        out = self.run_check(zone, name="shop.example.test", cnames={"shop.example.test": "shops.host.test"})
+        self.assertIn("CAA set for shop.example.test (found on shops.host.test via CNAME", out)
+
+    def test_non_utf8_value_is_not_a_failed_lookup(self):
+        out = self.run_check({"example.test": [(0, "issue", b"ca\xff.test")]})
+        self.assertNotIn("lookup failed", out)
+        self.assertIn("Certificates: ca", out)
 
     def test_lookup_failure_does_not_climb(self):
         zone = {"example.test": [(0, "issue", "pki.goog")]}
