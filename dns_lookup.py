@@ -1829,6 +1829,25 @@ def judge_host(fqdn, records, apex, resolver, timeout=8):
     return "DEAD", f"no answer on 80/443{where} (may be a non-web service)"
 
 
+def load_zone_file(path, domain):
+    """Read saved zone data for domain: `dig axfr` output or a BIND zone file.
+
+    Raises ValueError when the file cannot be read or holds no names under
+    domain, so a file for the wrong domain is never verified.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            zone = dns.zone.from_text(f.read(), origin=domain, relativize=True,
+                                      check_origin=False)
+    except (OSError, UnicodeDecodeError, dns.exception.DNSException) as e:
+        raise ValueError(f"cannot read zone file {path}: {e}")
+    # dnspython silently drops names outside the origin, so a file for another
+    # domain comes back empty rather than failing.
+    if not zone.nodes:
+        raise ValueError(f"zone file {path} holds no names under {domain}")
+    return zone
+
+
 def do_verify_subdomains(domain, zone, resolver, timeout=8):
     print_section_header("SUBDOMAIN VERIFICATION", C.MAGENTA)
     if zone is None:
@@ -3008,6 +3027,9 @@ def build_parser():
                    help="Attempt zone transfer on all NS")
     p.add_argument("--verify-subdomains", action="store_true",
                    help="AXFR the zone, then check each subdomain responds and belongs to the owner")
+    p.add_argument("--zone-file",      metavar="FILE",
+                   help="Saved AXFR output (dig axfr) to verify instead of a live "
+                        "transfer; implies --verify-subdomains, one domain only")
     p.add_argument("--http",           action="store_true",
                    help="Check HTTP/HTTPS reachability and follow redirects")
     p.add_argument("--ssl",            action="store_true",
@@ -3159,6 +3181,17 @@ def main():
     checks = {f: getattr(args, f, False) or args.all_checks for f in ALL_CHECK_FLAGS}
     # Standalone flags — not included in --all-checks
     checks["mail_headers"] = args.mail_headers
+    file_zone = None
+    if args.zone_file:
+        if len(domains) != 1:
+            print(f"{C.RED}Error: --zone-file needs exactly one domain, the zone's own{C.RESET}")
+            sys.exit(1)
+        try:
+            file_zone = load_zone_file(args.zone_file, domains[0])
+        except ValueError as e:
+            print(f"{C.RED}Error: {e}{C.RESET}")
+            sys.exit(1)
+        checks["verify_subdomains"] = True
     checks["summary"]      = args.summary
     run_watch   = args.watch
     run_compare = args.compare
@@ -3213,10 +3246,14 @@ def main():
 
             if checks["whois"]:       do_whois(domain)
             if checks["mail_audit"]:  do_mail_audit(domain, resolver, dkim_selector=args.dkim_selector)
-            if checks["axfr"] or checks["verify_subdomains"]:
-                zone = do_axfr(domain, resolver)
-                if checks["verify_subdomains"]:
-                    do_verify_subdomains(domain, zone, resolver, timeout=args.timeout)
+            # A zone file stands in for the transfer; --axfr still tests the live one.
+            zone = file_zone
+            if checks["axfr"] or (checks["verify_subdomains"] and zone is None):
+                live = do_axfr(domain, resolver)
+                if zone is None:
+                    zone = live
+            if checks["verify_subdomains"]:
+                do_verify_subdomains(domain, zone, resolver, timeout=args.timeout)
             if checks["http"]:        do_http_check(domain)
             if checks["ssl"]:         do_ssl_check(domain, timeout=args.timeout)
             if checks["rbl"]:         do_rbl_check(domain, resolver)

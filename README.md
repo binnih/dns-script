@@ -70,6 +70,7 @@ client2.is
 | `--mail-headers` | Analyse raw email headers pasted from stdin |
 | `--axfr` | Attempt zone transfer on all nameservers |
 | `--verify-subdomains` | AXFR the zone, then check each subdomain responds and belongs to the owner |
+| `--zone-file FILE` | Verify subdomains from saved AXFR output (`dig axfr`) instead of a live transfer |
 | `--http` | Check HTTP/HTTPS and follow redirect chain |
 | `--ssl` | Check SSL/TLS certificate (protocol, expiry, issuer, SANs, match, trust) |
 | `--cert-chain` | Verify full SSL certificate chain |
@@ -144,7 +145,14 @@ Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM
 Attempts AXFR against every IP of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe.
 
 ### Subdomain verification (`--verify-subdomains`)
-Needs a working zone transfer, so run it from a host your nameservers allow AXFR from. **Only run it against domains you own or are authorised to test.** Every A/AAAA/CNAME name in the zone (except the apex, wildcards and `_underscore` names) is checked in parallel and given one verdict, worst first:
+Needs a working zone transfer, so run it from a host your nameservers allow AXFR from. Or transfer the zone where that is allowed, save it, and verify from the file anywhere:
+
+```bash
+dig axfr example.com @ns1.example.com > example.com.txt
+python3 dns_lookup.py example.com --zone-file example.com.txt
+```
+
+`--zone-file` implies `--verify-subdomains` and takes exactly one domain, the zone's own. It reads `dig axfr` output or a BIND zone file; a file with no names under the domain is refused. Add `--axfr` to also test the live transfer. **Only run it against domains you own or are authorised to test.** Every A/AAAA/CNAME name in the zone (except the apex, wildcards and `_underscore` names) is checked in parallel and given one verdict, worst first:
 
 | Verdict | Meaning |
 |---|---|

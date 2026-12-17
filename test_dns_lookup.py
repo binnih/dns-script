@@ -1991,6 +1991,52 @@ class VerifySubdomainsReportTests(unittest.TestCase):
         axfr.assert_called_once()
         verify.assert_called_once()
 
+    def zone_file(self, text):
+        f = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+        f.write(text)
+        f.close()
+        self.addCleanup(os.remove, f.name)
+        return f.name
+
+    DIG = """; <<>> DiG 9.10.6 <<>> axfr x.test @ns1.x.test
+;; global options: +cmd
+x.test.\t3600\tIN\tSOA\tns1.x.test. admin.x.test. 1 3600 600 86400 300
+x.test.\t3600\tIN\tNS\tns1.x.test.
+www.x.test.\t3600\tIN\tCNAME\tx.test.
+ftp.x.test.\t3600\tIN\tA\t192.0.2.21
+x.test.\t3600\tIN\tSOA\tns1.x.test. admin.x.test. 1 3600 600 86400 300
+;; XFR size: 5 records (messages 1, bytes 200)
+"""
+
+    def test_dig_output_is_read_as_a_zone(self):
+        zone = dl.load_zone_file(self.zone_file(self.DIG), "x.test")
+        self.assertEqual(sorted(dl.zone_hosts(zone)), ["ftp.x.test", "www.x.test"])
+
+    def test_file_for_another_domain_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no names under other.test"):
+            dl.load_zone_file(self.zone_file(self.DIG), "other.test")
+
+    def test_missing_file_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "cannot read zone file"):
+            dl.load_zone_file("/nonexistent/zone.txt", "x.test")
+
+    def test_zone_file_replaces_the_live_transfer(self):
+        path = self.zone_file(self.DIG)
+        _, axfr, verify = self.run_main("--zone-file", path)
+        axfr.assert_not_called()
+        self.assertIn("ftp.x.test", dl.zone_hosts(verify.call_args.args[1]))
+
+    def test_zone_file_with_two_domains_is_an_error(self):
+        keep_colors(self)
+        out = io.StringIO()
+        with mock.patch.object(dl.sys, "argv", ["dns_lookup.py", "x.test", "y.test",
+                                                "--zone-file", self.zone_file(self.DIG)]), \
+             mock.patch.object(dl, "load_config", return_value=configparser.ConfigParser()), \
+             contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            dl.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("exactly one domain", out.getvalue())
+
     def test_axfr_hands_back_the_zone(self):
         zone = mock.Mock(nodes={})
         with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test"]), \
