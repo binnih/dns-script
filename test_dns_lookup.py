@@ -2053,5 +2053,57 @@ x.test.\t3600\tIN\tSOA\tns1.x.test. admin.x.test. 1 3600 600 86400 300
             self.assertIs(dl.do_axfr("example.test", None), zone)
 
 
+class CaaTests(unittest.TestCase):
+    """The CAA set a CA uses: the name's own, else the nearest parent's."""
+
+    def resolver(self, zone, broken=()):
+        def resolve(name, rtype):
+            if name in broken:
+                raise dl.dns.resolver.LifetimeTimeout()
+            if name not in zone:
+                raise dl.dns.resolver.NXDOMAIN()
+            return [mock.Mock(flags=f, tag=t.encode(), value=v.encode()) for f, t, v in zone[name]]
+        return mock.Mock(resolve=resolve)
+
+    def run_check(self, zone, name="www.example.test", broken=()):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.do_caa_check(name, self.resolver(zone, broken))
+        return out.getvalue()
+
+    def test_parent_set_applies_to_subdomain(self):
+        zone = {"example.test": [(0, "issue", "letsencrypt.org"), (0, "iodef", "mailto:sec@example.test")]}
+        self.assertEqual(dl.find_caa("a.www.example.test", self.resolver(zone))[0], "example.test")
+        out = self.run_check(zone)
+        self.assertIn("the set on parent example.test applies", out)
+        self.assertIn("Certificates: letsencrypt.org", out)
+        self.assertIn("Wildcards: same CAs", out)
+        self.assertIn("mailto:sec@example.test", out)
+
+    def test_own_set_wins_over_parent(self):
+        zone = {"www.example.test": [(0, "issue", "pki.goog")],
+                "example.test": [(0, "issue", "letsencrypt.org")]}
+        self.assertIn("Certificates: pki.goog", self.run_check(zone))
+
+    def test_no_caa_anywhere_means_any_ca(self):
+        self.assertIn("any CA may issue", self.run_check({}))
+
+    def test_semicolon_forbids_issuing(self):
+        zone = {"example.test": [(0, "issue", "letsencrypt.org; validationmethods=dns-01"),
+                                 (0, "issuewild", ";")]}
+        self.assertEqual(dl.caa_issuers(zone["example.test"], "issue"), ["letsencrypt.org"])
+        self.assertIn("Wildcards: no CA may issue", self.run_check(zone))
+
+    def test_unknown_critical_tag_blocks_issuing(self):
+        zone = {"example.test": [(128, "tbs", "x"), (0, "issue", "pki.goog")]}
+        self.assertIn("Critical tag CAs do not know: tbs", self.run_check(zone))
+
+    def test_lookup_failure_does_not_climb(self):
+        zone = {"example.test": [(0, "issue", "pki.goog")]}
+        out = self.run_check(zone, broken={"www.example.test"})
+        self.assertIn("CAA lookup failed", out)
+        self.assertNotIn("pki.goog", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

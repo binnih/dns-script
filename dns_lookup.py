@@ -2609,6 +2609,78 @@ def do_rdns(domain, resolver):
             print(f"  {fail(f'PTR lookup failed: {e}')}")
 
 
+# ── CAA ───────────────────────────────────────────────────────────────────────
+
+# Tags a CA may know. A critical (flag 128) tag outside this set blocks issuance.
+CAA_KNOWN_TAGS = {"issue", "issuewild", "iodef", "issuemail", "issuevmc",
+                  "contactemail", "contactphone"}
+
+
+def find_caa(domain, resolver):
+    """Climb from domain towards the root as a CA does (RFC 8659).
+
+    Returns (name, records) for the first name with CAA, or (None, []).
+    A lookup failure raises: CAs must refuse to issue then, so we must not
+    guess past it.
+    """
+    labels = domain.rstrip(".").split(".")
+    for i in range(len(labels)):
+        name = ".".join(labels[i:])
+        try:
+            answers = resolver.resolve(name, "CAA")
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+            continue
+        return name, [(r.flags, r.tag.decode().lower(), r.value.decode()) for r in answers]
+    return None, []
+
+
+def caa_issuers(records, tag):
+    """CAs named by issue or issuewild records; [] means no CA may issue."""
+    cas = [v.split(";")[0].strip() for _, t, v in records if t == tag]
+    return [c for c in cas if c]
+
+
+def do_caa_check(domain, resolver):
+    print_section_header("CAA — WHO MAY ISSUE CERTIFICATES", C.MAGENTA)
+    try:
+        name, records = find_caa(domain, resolver)
+    except Exception as e:
+        print(f"  {fail(f'CAA lookup failed: {e} — CAs must refuse to issue until it works')}")
+        return
+
+    if not name:
+        print(f"  {warn('No CAA record on this name or any parent — any CA may issue')}")
+        return
+    if name == domain.rstrip("."):
+        print(f"  {info(f'CAA set found on {name}')}")
+    else:
+        print(f"  {info(f'No CAA on {domain} — the set on parent {name} applies')}")
+    for flags, tag, value in records:
+        print(f"  {C.DIM}  [flags {flags}]  {tag} = {value}{C.RESET}")
+
+    unknown = [t for f, t, _ in records if f & 128 and t not in CAA_KNOWN_TAGS]
+    if unknown:
+        print(f"  {fail('Critical tag CAs do not know: ' + ', '.join(unknown) + ' — no CA will issue')}")
+
+    has_issue = any(t == "issue" for _, t, _ in records)
+    has_wild = any(t == "issuewild" for _, t, _ in records)
+    if has_issue:
+        cas = caa_issuers(records, "issue")
+        print(f"  {ok('Certificates: ' + ', '.join(cas)) if cas else warn('Certificates: no CA may issue')}")
+    else:
+        print(f"  {warn('No issue tag — any CA may issue normal certificates')}")
+    # Without issuewild, the issue tags (or their absence) cover wildcards too.
+    if has_wild:
+        cas = caa_issuers(records, "issuewild")
+        print(f"  {ok('Wildcards: ' + ', '.join(cas)) if cas else info('Wildcards: no CA may issue')}")
+    elif has_issue:
+        print(f"  {info('Wildcards: same CAs as above (no issuewild tag)')}")
+
+    iodef = [v for _, t, v in records if t == "iodef"]
+    if iodef:
+        print(f"  {info('Violation reports go to ' + ', '.join(iodef))}")
+
+
 # ── IPv6 readiness ────────────────────────────────────────────────────────────
 
 def do_ipv6(domain, resolver):
@@ -2696,7 +2768,7 @@ def load_config():
 ALL_CHECK_FLAGS = [
     "whois", "mail_audit", "axfr", "http", "ssl", "rbl", "cdn",
     "mx_ports", "subdomains", "dns_timing", "propagation", "dnssec",
-    "portscan", "cert_chain", "rdns", "ipv6", "verify_subdomains",
+    "portscan", "cert_chain", "rdns", "ipv6", "verify_subdomains", "caa",
 ]
 
 
@@ -3068,6 +3140,8 @@ def build_parser():
                    help="Check reverse DNS consistency (PTR forward-confirmed)")
     p.add_argument("--ipv6",           action="store_true",
                    help="Check IPv6 readiness (AAAA, MX IPv6, PTR)")
+    p.add_argument("--caa",            action="store_true",
+                   help="Show which CAs may issue certificates (CAA, parents included)")
     p.add_argument("--watch",          type=positive(int), metavar="SECONDS",
                    help="Re-query every N seconds and highlight changes")
     p.add_argument("--compare",         nargs=2, metavar=("DOMAIN_A", "DOMAIN_B"),
@@ -3273,6 +3347,7 @@ def main():
             if checks["cert_chain"]:  do_cert_chain(domain, timeout=args.timeout)
             if checks["rdns"]:        do_rdns(domain, resolver)
             if checks["ipv6"]:        do_ipv6(domain, resolver)
+            if checks["caa"]:         do_caa_check(domain, resolver)
 
     # Mail headers — run once interactively, not per-domain
     if checks["mail_headers"]:

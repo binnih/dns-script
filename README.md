@@ -84,6 +84,7 @@ client2.is
 | `--dnssec` | Validate DNSSEC chain of trust |
 | `--rdns` | Check reverse DNS consistency (PTR + forward confirmation) |
 | `--ipv6` | Check IPv6 readiness (AAAA, MX IPv6, PTR) |
+| `--caa` | Show which CAs may issue certificates, with the parent-domain rule |
 | `--summary` | Print a one-line-per-domain summary table at end |
 | `--all-checks` | Run all checks |
 
@@ -221,6 +222,9 @@ For each A record IP: looks up the PTR record, forward-confirms the PTR hostname
 
 ### IPv6 readiness (`--ipv6`)
 Checks for AAAA records on the domain, AAAA records on each MX host, and PTR records for all IPv6 addresses.
+
+### CAA (`--caa`)
+Finds the CAA set a certificate authority would use: the name's own records, or else the nearest parent's, as RFC 8659 says. A plain `-r CAA` lookup shows only the exact name, so `www.example.com` looks empty even when `example.com` restricts issuance. The check lists the CAs allowed for normal and wildcard certificates (`issue`, `issuewild`), where violation reports go (`iodef`), and warns when no CAA exists anywhere (any CA may issue) or a critical tag no CA knows blocks all issuance. A failed lookup is reported as such: CAs refuse to issue until it works.
 
 ### Bulk summary table (`--summary`)
 After processing all domains, prints a compact one-line-per-domain table showing A record, SSL days remaining (negative when expired, `untrusted` for self-signed or wrong-name certificates), HTTP status, DMARC policy (`*` = inherited from the parent domain), DKIM selector found, RBL status, and CDN/hosting provider. Colour-coded for quick scanning. Most useful with `-f domains.txt`.
