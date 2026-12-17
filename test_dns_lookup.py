@@ -1571,7 +1571,7 @@ class VerifyHostTests(unittest.TestCase):
 
     def verify(self, records, resolver, http=(None, None, [], "refused"),
                cert=None, body=""):
-        def fake_cert(host, timeout, verify=True):
+        def fake_cert(host, timeout, verify=True, port=443):
             if cert is None:
                 raise dl.ssl.SSLCertVerificationError("no")
             return cert, "TLSv1.3"
@@ -1661,6 +1661,68 @@ class VerifyHostTests(unittest.TestCase):
     def test_silent_foreign_host_is_dead(self):
         r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
         self.assertEqual(self.verify({"A": ["8.8.4.4"]}, r)[0], "DEAD")
+
+
+class ServiceProbeTests(unittest.TestCase):
+    APEX = VerifyHostTests.APEX
+
+    def test_name_prefix_picks_the_ports(self):
+        self.assertEqual(dl.service_ports("mail2.example.test"), [25, 587, 465, 993])
+        self.assertEqual(dl.service_ports("smtp-out.example.test"), [25, 587, 465])
+        self.assertEqual(dl.service_ports("www.example.test"), [])
+
+    def test_lookalike_domain_in_banner_does_not_count(self):
+        self.assertTrue(dl.names_domain("220 ftp.example.test FTP ready", "example.test"))
+        self.assertFalse(dl.names_domain("220 notexample.test ready", "example.test"))
+        self.assertFalse(dl.names_domain("220 example.test.evil.net", "example.test"))
+
+    def test_banner_is_read_and_stripped_of_escape_codes(self):
+        srv = dl.socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        def serve():
+            conn, _ = srv.accept()
+            conn.sendall(b"220 \x1b[31mhi\r\nsecond line\r\n")
+            conn.close()
+        t = dl.threading.Thread(target=serve)
+        t.start()
+        try:
+            self.assertEqual(dl.grab_banner("127.0.0.1", port, 2), "220 [31mhi")
+        finally:
+            t.join()
+            srv.close()
+        self.assertIsNone(dl.grab_banner("127.0.0.1", port, 1))  # nothing listening now
+
+    def verify(self, fqdn, banners, cert_ok=False):
+        r = FakeVerifyResolver({(fqdn, "A"): ["8.8.4.4"]})
+        def fake_cert(host, timeout, verify=True, port=443):
+            if not cert_ok or port == 443:
+                raise dl.ssl.SSLCertVerificationError("no")
+            return {}, "TLSv1.3"
+        with mock.patch.object(dl, "http_check_one", return_value=(None, None, [], "refused")), \
+             mock.patch.object(dl, "grab_banner", side_effect=lambda ip, port, t: banners.get(port)), \
+             mock.patch.object(dl, "ssl_get_cert", side_effect=fake_cert), \
+             mock.patch.object(dl, "ptr_names", return_value=[]):
+            return dl.verify_host(fqdn, {"A": ["8.8.4.4"]}, self.APEX, r)
+
+    def test_ftp_answering_is_not_dead(self):
+        verdict, detail = self.verify("ftp.example.test", {21: "220 ProFTPD ready"})
+        self.assertEqual(verdict, "UNVERIFIED")
+        self.assertIn("FTP 21 open (220 ProFTPD ready)", detail)
+
+    def test_banner_naming_the_domain_is_likely(self):
+        verdict, _ = self.verify("smtp.example.test", {25: "220 smtp.example.test ESMTP"})
+        self.assertEqual(verdict, "LIKELY")
+
+    def test_trusted_cert_on_imaps_is_owned(self):
+        verdict, detail = self.verify("imap.example.test", {993: ""}, cert_ok=True)
+        self.assertEqual(verdict, "OWNED")
+        self.assertIn("trusted certificate on 993", detail)
+
+    def test_silent_service_names_the_ports_tried(self):
+        verdict, detail = self.verify("ftp.example.test", {})
+        self.assertEqual((verdict, detail), ("DEAD", "no answer on 80/443/21"))
 
 
 class VerifySubdomainsReportTests(unittest.TestCase):

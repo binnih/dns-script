@@ -151,9 +151,11 @@ Needs a working zone transfer, so run it from a host your nameservers allow AXFR
 | `DANGLING` | CNAME target does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
 | `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner |
 | `INTERNAL` | Points to a non-public IP (private, loopback, CGNAT…) — leaks internal addressing. Not probed directly, though the web check uses the system resolver and follows redirects, so split-horizon DNS can still reach internal hosts. |
-| `DEAD` | No address, or nothing answers on 80/443 (may be a non-web service) |
+| `DEAD` | No address, or nothing answers on 80/443 or the name's own service ports |
 | `LIKELY` | Same IP, /24 (/48 for IPv6), or reverse DNS under the domain as the apex |
 | `OWNED` | A trusted certificate covers the exact name, or it redirects to the domain |
+
+Names that say what they run get their own protocol checked too, not only the web: `ftp` → 21, `ssh`/`sftp`/`git` → 22, `mail`/`email` → 25/587/465/993, `smtp` → 25/587/465, `mx` → 25, `imap` → 143/993, `pop`/`pop3` → 110/995, `ns`/`dns` → 53, `ldap` → 389/636, `rdp`/`remote` → 3389, `vpn` → 1194/1723, `db`/`mysql`/`postgres`/`sql` → their database port. A digit or dash suffix is ignored (`mail2`, `smtp-out`). An open port makes the name answer; a greeting banner that names the domain counts as `LIKELY`, and a trusted certificate on a TLS port (465/636/993/995) counts as `OWNED`.
 
 A trusted certificate proves that whoever controls the name *today* got one issued. After a completed takeover that is the attacker, so read `OWNED` as "no problem found", not as proof. Like the other checks, it is skipped with `--json`.
 

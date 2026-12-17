@@ -1105,7 +1105,7 @@ def _decode_der_cert(der_bytes):
             os.remove(tmp)
 
 
-def ssl_get_cert(domain, timeout=8, verify=True):
+def ssl_get_cert(domain, timeout=8, verify=True, port=443):
     """Open a TLS connection and return (cert_dict, protocol).
 
     Always returns a populated certificate dict. When verify=False, the
@@ -1120,7 +1120,7 @@ def ssl_get_cert(domain, timeout=8, verify=True):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     conn = ctx.wrap_socket(
-        socket.create_connection((domain, 443), timeout=timeout),
+        socket.create_connection((domain, port), timeout=timeout),
         server_hostname=domain
     )
     try:
@@ -1468,6 +1468,19 @@ TAKEOVER_SIGNATURES = [
     (r"\.fastly\.net$",                r"Fastly error: unknown domain"),
 ]
 
+# Subdomain name (letters before any digit or dash: mail2, smtp-out) → the
+# ports of the service it names, tried as well as 80/443.
+SERVICE_PORTS = {
+    "ftp": [21], "sftp": [22], "ssh": [22], "git": [22],
+    "mail": [25, 587, 465, 993], "email": [25, 587, 465, 993], "smtp": [25, 587, 465], "mx": [25],
+    "imap": [143, 993], "pop": [110, 995], "pop3": [110, 995],
+    "ns": [53], "dns": [53], "ldap": [389, 636], "ldaps": [636],
+    "rdp": [3389], "remote": [3389], "vpn": [1194, 1723],
+    "mysql": [3306], "db": [3306, 5432], "postgres": [5432], "sql": [1433],
+}
+# Ports that start with TLS: no banner, but a certificate to check.
+TLS_SERVICE_PORTS = {465, 636, 993, 995}
+
 # Worst first: the report lists findings in this order.
 VERDICTS = ["DANGLING", "UNVERIFIED", "INTERNAL", "DEAD", "LIKELY", "OWNED"]
 
@@ -1529,6 +1542,34 @@ def ptr_names(ip, resolver):
                 for r in resolver.resolve(dns.reversename.from_address(ip), "PTR")]
     except Exception:
         return []
+
+
+def service_ports(fqdn):
+    m = re.match(r"[a-z]+", fqdn.split(".")[0])
+    return SERVICE_PORTS.get(m.group() if m else "", [])
+
+
+def grab_banner(ip, port, timeout=5):
+    """Connect; return the server's first line ('' if it sends none), or None if closed."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            if port in TLS_SERVICE_PORTS:
+                return ""
+            s.settimeout(min(timeout, 3))  # SSH, FTP, SMTP, POP, IMAP speak first
+            try:
+                data = s.recv(256)
+            except socket.timeout:
+                return ""
+    except OSError:
+        return None
+    line = data.decode(errors="replace").splitlines()[0] if data.strip() else ""
+    # Printable only: a hostile banner must not send escape codes to the terminal.
+    return "".join(c for c in line if c.isprintable()).strip()
+
+
+def names_domain(text, domain):
+    """True if text mentions domain or a name under it, not a lookalike."""
+    return bool(re.search(rf"(?<![\w-]){re.escape(domain)}(?![\w-]|\.\w)", text, re.I))
 
 
 def apex_context(domain, resolver, timeout=8):
@@ -1594,11 +1635,29 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         if host != fqdn and under(host, domain):
             owned.append(f"redirects to {host}")
 
-    status = f"HTTP {code}" if code is not None else "no web response"
+    # Names like ftp. or mail. serve their own protocol, not (only) the web.
+    ports = service_ports(fqdn)
+    services, likely = [], []
+    port_names = dict(COMMON_PORTS)
+    for port in ports:
+        banner = grab_banner(ips[0], port, timeout)
+        if banner is None:
+            continue
+        label = f"{port_names.get(port, 'port')} {port} open"
+        services.append(f"{label} ({banner[:40]})" if banner else label)
+        if port in TLS_SERVICE_PORTS:
+            try:
+                ssl_get_cert(fqdn, timeout, verify=True, port=port)
+                owned.append(f"trusted certificate on {port}")
+            except Exception:
+                pass
+        elif names_domain(banner, domain):
+            likely.append(f"{port_names.get(port, port)} banner names {domain}")
+
+    status = "; ".join([f"HTTP {code}" if code is not None else "no web response"] + services)
     if owned:
         return "OWNED", f"{status}; " + ", ".join(owned)
 
-    likely = []
     if apex["ips"] & set(ips):
         likely.append(f"same IP as {domain}")
     elif any(same_net(ip, apex["ips"]) for ip in ips):
@@ -1608,8 +1667,10 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
     if likely:
         return "LIKELY", f"{status}; " + ", ".join(likely)
 
-    if code is not None:
+    if code is not None or services:
         return "UNVERIFIED", f"{status}; nothing ties it to {domain}"
+    if ports:
+        return "DEAD", f"no answer on 80/443/{'/'.join(map(str, ports))}"
     return "DEAD", "no answer on 80/443 (may be a non-web service)"
 
 
