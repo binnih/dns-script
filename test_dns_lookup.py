@@ -2016,6 +2016,12 @@ x.test.\t3600\tIN\tSOA\tns1.x.test. admin.x.test. 1 3600 600 86400 300
         with self.assertRaisesRegex(ValueError, "no names under other.test"):
             dl.load_zone_file(self.zone_file(self.DIG), "other.test")
 
+    def test_failed_dig_transfer_is_named_as_such(self):
+        path = self.zone_file("; <<>> DiG 9.10.6 <<>> axfr x.test @ns1.x.test\n"
+                              ";; global options: +cmd\n; Transfer failed.\n")
+        with self.assertRaisesRegex(ValueError, "failed transfer"):
+            dl.load_zone_file(path, "x.test")
+
     def test_missing_file_is_refused(self):
         with self.assertRaisesRegex(ValueError, "cannot read zone file"):
             dl.load_zone_file("/nonexistent/zone.txt", "x.test")

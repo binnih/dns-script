@@ -1837,9 +1837,15 @@ def load_zone_file(path, domain):
     """
     try:
         with open(path, encoding="utf-8") as f:
-            zone = dns.zone.from_text(f.read(), origin=domain, relativize=True,
-                                      check_origin=False)
-    except (OSError, UnicodeDecodeError, dns.exception.DNSException) as e:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"cannot read zone file {path}: {e}")
+    # dig still writes a file when the server refuses the transfer.
+    if "; Transfer failed." in text:
+        raise ValueError(f"zone file {path} is a failed transfer: dig could not get the zone")
+    try:
+        zone = dns.zone.from_text(text, origin=domain, relativize=True, check_origin=False)
+    except dns.exception.DNSException as e:
         raise ValueError(f"cannot read zone file {path}: {e}")
     # dnspython silently drops names outside the origin, so a file for another
     # domain comes back empty rather than failing.
