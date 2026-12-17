@@ -1626,11 +1626,14 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
     # Microsoft 365 that is a CNAME to autodiscover.outlook.com.
     autodiscover = fqdn.split(".")[0] == "autodiscover"
     if autodiscover and any(re.search(r"(^|\.)outlook\.com$", c) for c in cnames):
-        realm = m365_realm(domain, timeout)
+        # Ask about the domain this name serves (eu.example.com for
+        # autodiscover.eu.example.com): it can be verified without the apex.
+        mail_domain = fqdn.split(".", 1)[1]
+        realm = m365_realm(mail_domain, timeout)
         if realm in ("Managed", "Federated"):
-            return "OWNED", f"Microsoft 365 autodiscover; {domain} is verified in a Microsoft 365 tenant"
+            return "OWNED", f"Microsoft 365 autodiscover; {mail_domain} is verified in a Microsoft 365 tenant"
         if realm == "Unknown":
-            return "UNVERIFIED", (f"points to Microsoft 365, but {domain} is in no "
+            return "UNVERIFIED", (f"points to Microsoft 365, but {mail_domain} is in no "
                                   "Microsoft 365 tenant (stale record?)")
         # None: Microsoft could not be asked, so judge it like any other name.
 

@@ -1731,13 +1731,23 @@ class AutodiscoverTests(unittest.TestCase):
 
     def verify(self, realm, cnames=("autodiscover.outlook.com",)):
         r = FakeVerifyResolver({(self.FQDN, "A"): ["52.97.1.1"]})
+        return self.verify_name(self.FQDN, realm, cnames, r)
+
+    def verify_name(self, fqdn, realm, cnames, r):
         with mock.patch.object(dl, "m365_realm", return_value=realm) as self.realm, \
              mock.patch.object(dl, "http_check_one",
-                               return_value=("https://" + self.FQDN, 200,
-                                             [("https://" + self.FQDN, 200)], None)), \
+                               return_value=("https://" + fqdn, 200,
+                                             [("https://" + fqdn, 200)], None)), \
              mock.patch.object(dl, "ssl_get_cert", side_effect=OSError("no")), \
              mock.patch.object(dl, "ptr_names", return_value=[]):
-            return dl.verify_host(self.FQDN, {"CNAME": list(cnames)}, self.APEX, r)
+            return dl.verify_host(fqdn, {"CNAME": list(cnames)}, self.APEX, r)
+
+    def test_deeper_name_asks_about_the_domain_it_serves(self):
+        fqdn = "autodiscover.eu.example.test"
+        r = FakeVerifyResolver({(fqdn, "A"): ["52.97.1.1"]})
+        verdict, detail = self.verify_name(fqdn, "Managed", ("autodiscover.outlook.com",), r)
+        self.realm.assert_called_once_with("eu.example.test", 8)
+        self.assertIn("eu.example.test is verified", detail)
 
     def test_domain_in_a_tenant_is_owned(self):
         self.assertEqual(self.verify("Managed")[0], "OWNED")
