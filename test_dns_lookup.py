@@ -1057,13 +1057,13 @@ class DnssecTests(unittest.TestCase):
         self.assertIn("DS digest SHA-1 (1)", out)
         self.assertNotIn("Outdated", self.run_check()[0])
 
-    def test_blocked_google_falls_back_to_system_resolver(self):
-        out, _ = self.run_check(down={"8.8.8.8"})
+    def test_blocked_cloudflare_falls_back_to_system_resolver(self):
+        out, _ = self.run_check(down={"1.1.1.1"})
         self.assertIn("Using the system resolver 10.0.0.1", out)
         self.assertIn("validated by 10.0.0.1", out)
 
     def test_nobody_answering_stops(self):
-        out, _ = self.run_check(down={"8.8.8.8", "10.0.0.1"})
+        out, _ = self.run_check(down={"1.1.1.1", "10.0.0.1"})
         self.assertIn("No resolver answered", out)
 
     def test_ds_without_dnskey_is_broken(self):

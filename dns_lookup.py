@@ -2398,9 +2398,9 @@ def do_dnssec(domain, resolver, ad_server=None):
     # validates. Honour --resolver when the user named one, since then they
     # are testing that resolver; otherwise ask a known validating one,
     # because many system and corporate resolvers do not validate.
-    # When 8.8.8.8 is blocked, fall back to the system resolver.
-    servers = [ad_server] if ad_server else ["8.8.8.8"] + [
-        str(n) for n in resolver.nameservers[:1] if str(n) != "8.8.8.8"]
+    # When 1.1.1.1 is blocked, fall back to the system resolver.
+    servers = [ad_server] if ad_server else ["1.1.1.1"] + [
+        str(n) for n in resolver.nameservers[:1] if str(n) != "1.1.1.1"]
     timeout = resolver.lifetime
     resp = None
     for ns in servers:
