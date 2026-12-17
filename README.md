@@ -148,7 +148,7 @@ Needs a working zone transfer, so run it from a host your nameservers allow AXFR
 
 | Verdict | Meaning |
 |---|---|
-| `DANGLING` | CNAME target does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly, Zendesk). **Subdomain takeover risk.** |
+| `DANGLING` | CNAME target does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
 | `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner |
 | `INTERNAL` | Points to a non-public IP (private, loopback, CGNAT…) — leaks internal addressing. Not probed directly, though the web check uses the system resolver and follows redirects, so split-horizon DNS can still reach internal hosts. |
 | `DEAD` | No address, or nothing answers on 80/443 (may be a non-web service) |

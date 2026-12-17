@@ -1592,6 +1592,27 @@ class VerifyHostTests(unittest.TestCase):
                                  body="<h1>There isn't a GitHub Pages site here.</h1>")
         self.assertEqual(verdict, "DANGLING")
 
+    def test_fingerprint_only_on_the_http_page_is_still_found(self):
+        """Fastly answers HTTPS for an unknown name with a 421 that lacks the text."""
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["151.101.1.57"]})
+        pages = {"https://sub.example.test": "Requested host does not match any SANs",
+                 "http://sub.example.test": "<p>Fastly error: unknown domain: sub.example.test.</p>"}
+        with mock.patch.object(dl, "http_check_one",
+                               return_value=("https://sub.example.test", 421,
+                                             [("https://sub.example.test", 421)], None)), \
+             mock.patch.object(dl, "fetch_body", side_effect=lambda url, t: pages[url]):
+            verdict = dl.verify_host("sub.example.test", {"CNAME": ["x.global.ssl.fastly.net"]},
+                                     self.APEX, r)[0]
+        self.assertEqual(verdict, "DANGLING")
+
+    def test_shopify_domain_no_store_claims_is_dangling(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["23.227.38.74"]})
+        verdict, _ = self.verify({"CNAME": ["shops.myshopify.com"]}, r,
+                                 http=("http://sub.example.test", 409,
+                                       [("http://sub.example.test", 409)], None),
+                                 body="error code: 1001")
+        self.assertEqual(verdict, "DANGLING")
+
     def test_private_address_is_internal_and_not_probed(self):
         r = FakeVerifyResolver({("sub.example.test", "A"): ["10.0.0.5"]})
         with mock.patch.object(dl, "http_check_one") as http:

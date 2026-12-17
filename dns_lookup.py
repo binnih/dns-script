@@ -1455,15 +1455,17 @@ def do_subdomain_check(domain, resolver):
 
 # ── Subdomain verification (from AXFR) ───────────────────────────────────────
 
-# (CNAME target pattern, text on that provider's "nothing configured here" page).
+# (CNAME target pattern, regex for that provider's "nothing configured here" page).
 # A CNAME to one of these that shows the page can be claimed by anyone.
+# Checked against the live pages 2026-12-17. Zendesk is left out: it answers
+# scripts with a Cloudflare bot check, so its page can never be seen.
 TAKEOVER_SIGNATURES = [
-    (r"(^|\.)s3[.-]([a-z0-9-]+\.)*amazonaws\.com$", "NoSuchBucket"),
-    (r"\.github\.io$",                 "There isn't a GitHub Pages site here"),
-    (r"\.(herokuapp|herokudns)\.com$", "no-such-app"),
-    (r"\.myshopify\.com$",             "Sorry, this shop is currently unavailable"),
-    (r"\.fastly\.net$",                "Fastly error: unknown domain"),
-    (r"\.zendesk\.com$",               "Help Center Closed"),
+    (r"(^|\.)s3[.-]([a-z0-9-]+\.)*amazonaws\.com$", r"NoSuchBucket"),
+    (r"\.github\.io$",                 r"There isn't a GitHub Pages site here"),
+    (r"\.(herokuapp|herokudns)\.com$", r"no-such-app"),
+    # Gone store: "Store unavailable"; domain no store has connected: Cloudflare 1001.
+    (r"\.myshopify\.com$",             r"<title>Store unavailable|error code: 1001\b"),
+    (r"\.fastly\.net$",                r"Fastly error: unknown domain"),
 ]
 
 # Worst first: the report lists findings in this order.
@@ -1563,14 +1565,17 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         return "INTERNAL", f"private address {private[0]} in public DNS"
 
     final, code, chain, _ = http_check_one(f"https://{fqdn}", timeout)
-    https_code, start = code, f"https://{fqdn}"
+    https_code = code
     if code is None:
-        start = f"http://{fqdn}"
-        final, code, chain, _ = http_check_one(start, timeout)
+        final, code, chain, _ = http_check_one(f"http://{fqdn}", timeout)
 
     sig = next((text for pat, text in TAKEOVER_SIGNATURES
                 for c in cnames if re.search(pat, c, re.IGNORECASE)), None)
-    if sig and code is not None and sig.lower() in fetch_body(start, timeout).lower():
+    # Both schemes: over HTTPS some providers fail the TLS name check first
+    # (Fastly answers 421) and only the HTTP page carries the fingerprint.
+    if sig and code is not None and any(
+            re.search(sig, fetch_body(f"{s}://{fqdn}", timeout), re.IGNORECASE)
+            for s in ("https", "http")):
         return "DANGLING", f"CNAME → {cnames[0]} shows the provider's unclaimed page (takeover risk)"
 
     owned = []
