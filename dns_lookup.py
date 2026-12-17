@@ -1481,6 +1481,20 @@ SERVICE_PORTS = {
 # Ports that start with TLS: no banner, but a certificate to check.
 TLS_SERVICE_PORTS = {465, 636, 993, 995}
 
+# Names Microsoft 365 has customers CNAME to its services: name → (target
+# pattern, what it is). Proof of ownership is the domain being verified in a
+# Microsoft 365 tenant, since the target's certificate is Microsoft's.
+M365_NAMES = {
+    "autodiscover":           (r"(^|\.)outlook\.com$", "Microsoft 365 autodiscover"),
+    "enterpriseenrollment":   (r"(^|\.)manage(-beta)?\.microsoft\.com$", "Intune enrollment"),
+    "enterpriseregistration": (r"(^|\.)enterpriseregistration\.windows\.net$", "Entra device registration"),
+    "msoid":                  (r"(^|\.)microsoftonline-p\.net$", "Microsoft 365 sign-in (msoid)"),
+    "lyncdiscover":           (r"(^|\.)online\.lync\.com$", "Skype/Teams discovery"),
+    "sip":                    (r"(^|\.)online\.lync\.com$", "Skype/Teams SIP"),
+}
+# Names mail clients look up settings at, and then send passwords to.
+CREDENTIAL_CLIENTS = {"autodiscover": "Outlook", "autoconfig": "Thunderbird"}
+
 # Worst first: the report lists findings in this order.
 VERDICTS = ["DANGLING", "UNVERIFIED", "INTERNAL", "DEAD", "LIKELY", "OWNED"]
 
@@ -1589,6 +1603,20 @@ def m365_realm(domain, timeout=8):
         return None
 
 
+def autoconfig_summary(fqdn, mail_domain, timeout=8):
+    """Describe the Thunderbird mail settings served at fqdn, as a one-item list, or []."""
+    for scheme in ("https", "http"):
+        xml = fetch_body(f"{scheme}://{fqdn}/mail/config-v1.1.xml", timeout)
+        if "<clientConfig" not in xml:
+            continue
+        hosts = sorted(set(re.findall(r"<hostname>\s*([^<\s]+)\s*</hostname>", xml)))
+        hosts = "".join(c for c in ", ".join(hosts[:3]) if c.isprintable())
+        mine = re.search(rf"<domain>\s*{re.escape(mail_domain)}\s*</domain>", xml, re.I)
+        note = "" if mine else f", not listed for {mail_domain}"
+        return [f"mail autoconfig ({hosts or 'no servers'}{note})"]
+    return []
+
+
 def apex_context(domain, resolver, timeout=8):
     """What the subdomains are compared against: the apex's IPs and cert org."""
     ips = resolve_ips(domain, resolver) + resolve_ips(domain, resolver, "AAAA")
@@ -1613,7 +1641,16 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         except Exception:
             pass
 
+    # The domain this name serves: eu.example.com for autodiscover.eu.example.com.
+    # It can be set up in Microsoft 365 or a mail client without the apex.
+    first, mail_domain = fqdn.split(".", 1)
+    m365 = M365_NAMES.get(first)
+    m365 = m365 if m365 and any(re.search(m365[0], c) for c in cnames) else None
+
     if cnames and nxdomain:
+        if m365:
+            # The target is in Microsoft's own zone, so nobody else can claim it.
+            return "DEAD", f"{m365[1]} CNAME → {cnames[0]}, which Microsoft no longer serves; remove the record"
         return "DANGLING", f"CNAME → {cnames[0]} does not resolve (takeover risk)"
     if not ips:
         return "DEAD", "no A/AAAA address"
@@ -1622,18 +1659,12 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         # Not probed directly: connecting would reach into the network this runs from.
         return "INTERNAL", f"private address {private[0]} in public DNS"
 
-    # Outlook finds a mailbox's settings at autodiscover.<domain>; for
-    # Microsoft 365 that is a CNAME to autodiscover.outlook.com.
-    autodiscover = fqdn.split(".")[0] == "autodiscover"
-    if autodiscover and any(re.search(r"(^|\.)outlook\.com$", c) for c in cnames):
-        # Ask about the domain this name serves (eu.example.com for
-        # autodiscover.eu.example.com): it can be verified without the apex.
-        mail_domain = fqdn.split(".", 1)[1]
+    if m365:
         realm = m365_realm(mail_domain, timeout)
         if realm in ("Managed", "Federated"):
-            return "OWNED", f"Microsoft 365 autodiscover; {mail_domain} is verified in a Microsoft 365 tenant"
+            return "OWNED", f"{m365[1]}; {mail_domain} is verified in a Microsoft 365 tenant"
         if realm == "Unknown":
-            return "UNVERIFIED", (f"points to Microsoft 365, but {mail_domain} is in no "
+            return "UNVERIFIED", (f"{m365[1]} CNAME, but {mail_domain} is in no "
                                   "Microsoft 365 tenant (stale record?)")
         # None: Microsoft could not be asked, so judge it like any other name.
 
@@ -1686,6 +1717,9 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         elif names_domain(banner, domain):
             likely.append(f"{port_names.get(port, port)} banner names {domain}")
 
+    if first == "autoconfig" and code is not None:
+        services += autoconfig_summary(fqdn, mail_domain, timeout)
+
     status = "; ".join([f"HTTP {code}" if code is not None else "no web response"] + services)
     if owned:
         return "OWNED", f"{status}; " + ", ".join(owned)
@@ -1700,7 +1734,8 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         return "LIKELY", f"{status}; " + ", ".join(likely)
 
     if code is not None or services:
-        risk = "; Outlook may send mail passwords here" if autodiscover else ""
+        client = CREDENTIAL_CLIENTS.get(first)
+        risk = f"; {client} may send mail passwords here" if client else ""
         return "UNVERIFIED", f"{status}; nothing ties it to {domain}{risk}"
     if ports:
         return "DEAD", f"no answer on 80/443/{'/'.join(map(str, ports))}"

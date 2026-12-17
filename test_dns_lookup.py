@@ -1770,6 +1770,81 @@ class AutodiscoverTests(unittest.TestCase):
         self.realm.assert_called_once()
 
 
+class MicrosoftNamesTests(unittest.TestCase):
+    APEX = AutodiscoverTests.APEX
+    verify_name = AutodiscoverTests.verify_name
+
+    def run_name(self, first, target, realm):
+        fqdn = f"{first}.example.test"
+        r = FakeVerifyResolver({(fqdn, "A"): ["20.190.147.39"]})
+        return self.verify_name(fqdn, realm, (target,), r)
+
+    def test_intune_enrollment_in_a_tenant_is_owned(self):
+        verdict, detail = self.run_name("enterpriseenrollment",
+                                        "enterpriseenrollment-s.manage.microsoft.com", "Managed")
+        self.assertEqual(verdict, "OWNED")
+        self.assertIn("Intune enrollment", detail)
+
+    def test_device_registration_in_a_tenant_is_owned(self):
+        verdict, _ = self.run_name("enterpriseregistration",
+                                   "enterpriseregistration.windows.net", "Federated")
+        self.assertEqual(verdict, "OWNED")
+
+    def test_msoid_in_no_tenant_is_stale(self):
+        verdict, detail = self.run_name("msoid", "clientconfig.microsoftonline-p.net", "Unknown")
+        self.assertEqual(verdict, "UNVERIFIED")
+        self.assertIn("stale record", detail)
+
+    def test_retired_microsoft_target_is_dead_not_a_takeover(self):
+        fqdn = "lyncdiscover.example.test"
+        r = FakeVerifyResolver({}, nxdomain={fqdn})
+        verdict, detail = self.verify_name(fqdn, "Managed", ("webdir.online.lync.com",), r)
+        self.assertEqual(verdict, "DEAD")
+        self.assertIn("remove the record", detail)
+
+    def test_name_pointing_elsewhere_does_not_ask_microsoft(self):
+        self.run_name("enterpriseenrollment", "mdm.other-vendor.test", "Managed")
+        self.realm.assert_not_called()
+
+
+class AutoconfigTests(unittest.TestCase):
+    XML = """<clientConfig version="1.1"><emailProvider id="example.test">
+      <domain>example.test</domain>
+      <incomingServer type="imap"><hostname>imap.example.test</hostname></incomingServer>
+      <outgoingServer type="smtp"><hostname> smtp.example.test </hostname></outgoingServer>
+    </emailProvider></clientConfig>"""
+
+    def summary(self, pages, mail_domain="example.test"):
+        with mock.patch.object(dl, "fetch_body", side_effect=lambda url, t: pages.get(url, "")):
+            return dl.autoconfig_summary("autoconfig." + mail_domain, mail_domain)
+
+    def test_servers_are_listed(self):
+        url = "https://autoconfig.example.test/mail/config-v1.1.xml"
+        self.assertEqual(self.summary({url: self.XML}),
+                         ["mail autoconfig (imap.example.test, smtp.example.test)"])
+
+    def test_config_for_another_domain_is_flagged(self):
+        url = "http://autoconfig.other.test/mail/config-v1.1.xml"
+        out = self.summary({url: self.XML}, mail_domain="other.test")
+        self.assertIn("not listed for other.test", out[0])
+
+    def test_no_config_adds_nothing(self):
+        self.assertEqual(self.summary({}), [])
+
+    def test_unverified_autoconfig_warns_about_passwords(self):
+        fqdn = "autoconfig.example.test"
+        r = FakeVerifyResolver({(fqdn, "A"): ["8.8.4.4"]})
+        with mock.patch.object(dl, "http_check_one",
+                               return_value=("https://" + fqdn, 200, [("https://" + fqdn, 200)], None)), \
+             mock.patch.object(dl, "ssl_get_cert", side_effect=OSError("no")), \
+             mock.patch.object(dl, "fetch_body", return_value=self.XML), \
+             mock.patch.object(dl, "ptr_names", return_value=[]):
+            verdict, detail = dl.verify_host(fqdn, {"A": ["8.8.4.4"]}, VerifyHostTests.APEX, r)
+        self.assertEqual(verdict, "UNVERIFIED")
+        self.assertIn("mail autoconfig (imap.example.test", detail)
+        self.assertIn("Thunderbird may send mail passwords here", detail)
+
+
 class VerifySubdomainsReportTests(unittest.TestCase):
     def test_no_zone_says_axfr_is_needed(self):
         out = io.StringIO()
