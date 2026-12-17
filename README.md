@@ -282,7 +282,7 @@ python3 -m unittest discover
 ```
 
 165 tests, run on every push and pull request by `.github/workflows/tests.yml`
-against Python 3.9, 3.11 and 3.13. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
+against Python 3.11, 3.13 and 3.14. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
 parsing and the DMARC parent fallback, RBL responses, CDN ranges, AXFR and
 SSL verdicts, redirects, email headers, wildcard handling, watch diffs, the
 summary columns, config handling and IDN names. DNS and network calls are
