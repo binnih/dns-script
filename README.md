@@ -69,6 +69,7 @@ client2.is
 | `--dkim-selector SEL` | Extra DKIM selector to check alongside common ones |
 | `--mail-headers` | Analyse raw email headers pasted from stdin |
 | `--axfr` | Attempt zone transfer on all nameservers |
+| `--verify-subdomains` | AXFR the zone, then check each subdomain responds and belongs to the owner |
 | `--http` | Check HTTP/HTTPS and follow redirect chain |
 | `--ssl` | Check SSL/TLS certificate (protocol, expiry, issuer, SANs, match, trust) |
 | `--cert-chain` | Verify full SSL certificate chain |
@@ -140,7 +141,21 @@ Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colo
 Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and does a quick RBL check on the originating IP. Useful when a client reports mail going to spam.
 
 ### Zone transfer (`--axfr`)
-Attempts AXFR against every IP of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is flagged as a security risk and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe.
+Attempts AXFR against every IP of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe.
+
+### Subdomain verification (`--verify-subdomains`)
+Needs a working zone transfer, so run it from a host your nameservers allow AXFR from. **Only run it against domains you own or are authorised to test.** Every A/AAAA/CNAME name in the zone (except the apex, wildcards and `_underscore` names) is checked in parallel and given one verdict, worst first:
+
+| Verdict | Meaning |
+|---|---|
+| `DANGLING` | CNAME target does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly, Zendesk). **Subdomain takeover risk.** |
+| `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner |
+| `INTERNAL` | Points to a private IP — leaks internal addressing. Not probed. |
+| `DEAD` | No address, or nothing answers on 80/443 (may be a non-web service) |
+| `LIKELY` | Same IP, /24 (/48 for IPv6), CDN/provider, or reverse DNS as the apex |
+| `OWNED` | A trusted certificate covers the exact name, or it redirects to the domain |
+
+A trusted certificate proves that whoever controls the name *today* got one issued. After a completed takeover that is the attacker, so read `OWNED` as "no problem found", not as proof. Like the other checks, it is skipped with `--json`.
 
 ### HTTP / HTTPS (`--http`)
 HEAD request to both `https://` and `http://` (retried with GET if the server answers HEAD with 405/501), manually follows the full redirect chain, prints each hop with its status code.

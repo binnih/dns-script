@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 from functools import lru_cache
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 import os
 import configparser
 
@@ -932,12 +932,14 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
 # ── Zone transfer (AXFR) ──────────────────────────────────────────────────────
 
 def do_axfr(domain, resolver):
+    """Try AXFR on every nameserver address; return the first zone transferred, or None."""
     print_section_header("ZONE TRANSFER (AXFR)", C.MAGENTA)
     ns_list = resolve_ns(domain, resolver)
     if not ns_list:
         print(f"  {fail('No NS records found')}")
-        return
+        return None
 
+    zone = None
     any_success = False
     untested = 0
     for ns in ns_list:
@@ -966,7 +968,8 @@ def do_axfr(domain, resolver):
                 else:
                     print(f"  {warn(f'{where}: could not test — {err}')}")
                 continue
-            print(f"  {C.RED}{C.BOLD}✘ ZONE TRANSFER SUCCEEDED on {where} — security risk!{C.RESET}")
+            print(f"  {C.YELLOW}{C.BOLD}?  ZONE TRANSFER SUCCEEDED on {where} — is this host meant to be allowed?{C.RESET}")
+            zone = zone or z
             names = sorted(z.nodes.keys())
             for name in names[:50]:
                 node = z[name]
@@ -986,11 +989,12 @@ def do_axfr(domain, resolver):
             untested += 1
 
     if any_success:
-        return
+        return zone
     if untested:
         print(f"  {warn(f'Could not test {untested} of {len(ns_list)} nameservers — result incomplete')}")
     else:
         print(f"  {ok('Zone transfer blocked on all nameservers — good')}")
+    return None
 
 
 # ── HTTP / HTTPS check ────────────────────────────────────────────────────────
@@ -1447,6 +1451,199 @@ def do_subdomain_check(domain, resolver):
         val_str = ", ".join(vals[:3])
         if len(vals) > 3: val_str += "..."
         print(f"  {C.GREEN}{fqdn:<40}{C.RESET}  {C.DIM}{rtype}  {val_str}{C.RESET}")
+
+
+# ── Subdomain verification (from AXFR) ───────────────────────────────────────
+
+# (CNAME target pattern, text on that provider's "nothing configured here" page).
+# A CNAME to one of these that shows the page can be claimed by anyone.
+TAKEOVER_SIGNATURES = [
+    (r"(^|\.)s3[.-]([a-z0-9-]+\.)*amazonaws\.com$", "NoSuchBucket"),
+    (r"\.github\.io$",                 "There isn't a GitHub Pages site here"),
+    (r"\.(herokuapp|herokudns)\.com$", "no-such-app"),
+    (r"\.myshopify\.com$",             "Sorry, this shop is currently unavailable"),
+    (r"\.fastly\.net$",                "Fastly error: unknown domain"),
+    (r"\.zendesk\.com$",               "Help Center Closed"),
+]
+
+# Worst first: the report lists findings in this order.
+VERDICTS = ["DANGLING", "UNVERIFIED", "INTERNAL", "DEAD", "LIKELY", "OWNED"]
+
+
+def zone_hosts(zone):
+    """Map each name in a zone that can serve a site to its A/AAAA/CNAME values.
+
+    Skips the apex (it is the reference), wildcards (no single name to probe)
+    and _underscore names (DKIM, DMARC, SRV), which never serve a site.
+    """
+    hosts = {}
+    for name, node in zone.nodes.items():
+        rel = name.relativize(zone.origin).to_text()
+        if rel == "@" or any(l == "*" or l.startswith("_") for l in rel.split(".")):
+            continue
+        fqdn = name.derelativize(zone.origin).to_text().rstrip(".").lower()
+        for rds in node.rdatasets:
+            rtype = dns.rdatatype.to_text(rds.rdtype)
+            if rtype in ("A", "AAAA", "CNAME"):
+                hosts.setdefault(fqdn, {})[rtype] = [
+                    rd.to_text(origin=zone.origin, relativize=False).rstrip(".").lower()
+                    for rd in rds]
+    return hosts
+
+
+def fetch_body(url, timeout=8, limit=65536):
+    """GET a page and return the start of its body, error pages included; '' on failure."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, headers={"User-Agent": "dns-lookup-tool/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return r.read(limit).decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.read(limit).decode(errors="replace")
+    except Exception:
+        return ""
+
+
+def cert_org(cert):
+    return dict(x[0] for x in cert.get("subject", [])).get("organizationName")
+
+
+def under(host, domain):
+    return host == domain or host.endswith("." + domain)
+
+
+def same_net(ip, others):
+    """True if ip shares a /24 (IPv4) or /48 (IPv6) with any of others."""
+    a = ipaddress.ip_address(ip)
+    net = ipaddress.ip_network(f"{ip}/{24 if a.version == 4 else 48}", strict=False)
+    return any(ipaddress.ip_address(o) in net for o in others)
+
+
+def ptr_names(ip, resolver):
+    try:
+        return [str(r.target).rstrip(".").lower()
+                for r in resolver.resolve(dns.reversename.from_address(ip), "PTR")]
+    except Exception:
+        return []
+
+
+def apex_context(domain, resolver, timeout=8):
+    """What the subdomains are compared against: the apex's IPs, providers and cert org."""
+    ips = resolve_ips(domain, resolver) + resolve_ips(domain, resolver, "AAAA")
+    try:
+        org = cert_org(ssl_get_cert(domain, timeout, verify=False)[0])
+    except Exception:
+        org = None
+    return {"domain": domain, "ips": set(ips), "org": org,
+            "cdn": detect_cdn({"ns": resolve_ns(domain, resolver), "a": ips})}
+
+
+def verify_host(fqdn, records, apex, resolver, timeout=8):
+    """Return (verdict, detail) for one subdomain taken from the zone."""
+    domain = apex["domain"]
+    cnames = records.get("CNAME", [])
+    ips, nxdomain = [], False
+    for rtype in ("A", "AAAA"):
+        try:
+            ips += [str(r) for r in resolver.resolve(fqdn, rtype)]
+        except dns.resolver.NXDOMAIN:
+            nxdomain = True
+            break
+        except Exception:
+            pass
+
+    if cnames and nxdomain:
+        return "DANGLING", f"CNAME → {cnames[0]} does not resolve (takeover risk)"
+    if not ips:
+        return "DEAD", "no A/AAAA address"
+    private = [ip for ip in ips if ipaddress.ip_address(ip).is_private]
+    if private:
+        # Not probed: connecting would reach into the network this runs from.
+        return "INTERNAL", f"private address {private[0]} in public DNS"
+
+    final, code, chain, _ = http_check_one(f"https://{fqdn}", timeout)
+    start = f"https://{fqdn}"
+    if code is None:
+        start = f"http://{fqdn}"
+        final, code, chain, _ = http_check_one(start, timeout)
+
+    sig = next((text for pat, text in TAKEOVER_SIGNATURES
+                for c in cnames if re.search(pat, c, re.IGNORECASE)), None)
+    if sig and code is not None and sig.lower() in fetch_body(start, timeout).lower():
+        return "DANGLING", f"CNAME → {cnames[0]} shows the provider's unclaimed page (takeover risk)"
+
+    owned = []
+    try:
+        # verify=True checks the chain and the name, so success means a CA
+        # saw someone prove control of this exact name.
+        cert, _ = ssl_get_cert(fqdn, timeout, verify=True)
+        org = cert_org(cert)
+        same = f", same organisation as {domain} ({org})" if org and org == apex["org"] else ""
+        owned.append(f"trusted certificate{same}")
+    except Exception:
+        pass
+    if code is not None and len(chain) > 1:
+        host = (urlparse(final).hostname or "").lower()
+        if host != fqdn and under(host, domain):
+            owned.append(f"redirects to {host}")
+
+    status = f"HTTP {code}" if code is not None else "no web response"
+    if owned:
+        return "OWNED", f"{status}; " + ", ".join(owned)
+
+    likely = []
+    if apex["ips"] & set(ips):
+        likely.append(f"same IP as {domain}")
+    elif any(same_net(ip, apex["ips"]) for ip in ips):
+        likely.append(f"same network as {domain}")
+    shared = detect_cdn({"a": ips, "cname": cnames}) & apex["cdn"]
+    if shared:
+        likely.append(f"same provider ({', '.join(sorted(shared))})")
+    if any(under(p, domain) for ip in ips for p in ptr_names(ip, resolver)):
+        likely.append(f"reverse DNS under {domain}")
+    if likely:
+        return "LIKELY", f"{status}; " + ", ".join(likely)
+
+    if code is not None:
+        return "UNVERIFIED", f"{status}; nothing ties it to {domain}"
+    return "DEAD", "no answer on 80/443 (may be a non-web service)"
+
+
+def do_verify_subdomains(domain, zone, resolver, timeout=8):
+    print_section_header("SUBDOMAIN VERIFICATION", C.MAGENTA)
+    if zone is None:
+        print(f"  {fail('Needs a zone transfer, and AXFR was not allowed from here')}")
+        return
+    hosts = zone_hosts(zone)
+    if not hosts:
+        print(f"  {info('Zone has no subdomains with A/AAAA/CNAME records')}")
+        return
+
+    apex = apex_context(domain, resolver, timeout)
+
+    def check(fqdn):
+        try:
+            return (fqdn, *verify_host(fqdn, hosts[fqdn], apex, resolver, timeout))
+        except Exception as e:
+            return fqdn, "UNVERIFIED", f"check failed: {e}"
+
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        rows = list(ex.map(check, hosts))
+    rows.sort(key=lambda r: (VERDICTS.index(r[1]), r[0]))
+
+    colors = {"DANGLING": C.RED, "UNVERIFIED": C.YELLOW, "INTERNAL": C.YELLOW,
+              "DEAD": C.DIM, "LIKELY": C.BLUE, "OWNED": C.GREEN}
+    width = min(max(len(r[0]) for r in rows), 45)
+    for fqdn, verdict, detail in rows:
+        print(f"  {colors[verdict]}{verdict:<10}{C.RESET}  {fqdn:<{width}}  {C.DIM}{detail}{C.RESET}")
+
+    counts = Counter(v for _, v, _ in rows)
+    tally = ", ".join(f"{counts[v]} {v.lower()}" for v in VERDICTS if counts[v])
+    print(f"\n  {C.DIM}{len(rows)} subdomain(s): {tally}{C.RESET}")
+    if counts["DANGLING"]:
+        print(f"  {fail('Remove or repoint DANGLING records: anyone can claim what they point to')}")
 
 
 @lru_cache(maxsize=None)
@@ -2256,7 +2453,7 @@ def load_config():
 ALL_CHECK_FLAGS = [
     "whois", "mail_audit", "axfr", "http", "ssl", "rbl", "cdn",
     "mx_ports", "subdomains", "dns_timing", "propagation", "dnssec",
-    "portscan", "cert_chain", "rdns", "ipv6",
+    "portscan", "cert_chain", "rdns", "ipv6", "verify_subdomains",
 ]
 
 
@@ -2591,6 +2788,8 @@ def build_parser():
     p.add_argument("--dkim-selector",  help="Extra DKIM selector to check")
     p.add_argument("--axfr",           action="store_true",
                    help="Attempt zone transfer on all NS")
+    p.add_argument("--verify-subdomains", action="store_true",
+                   help="AXFR the zone, then check each subdomain responds and belongs to the owner")
     p.add_argument("--http",           action="store_true",
                    help="Check HTTP/HTTPS reachability and follow redirects")
     p.add_argument("--ssl",            action="store_true",
@@ -2796,7 +2995,10 @@ def main():
 
             if checks["whois"]:       do_whois(domain)
             if checks["mail_audit"]:  do_mail_audit(domain, resolver, dkim_selector=args.dkim_selector)
-            if checks["axfr"]:        do_axfr(domain, resolver)
+            if checks["axfr"] or checks["verify_subdomains"]:
+                zone = do_axfr(domain, resolver)
+                if checks["verify_subdomains"]:
+                    do_verify_subdomains(domain, zone, resolver, timeout=args.timeout)
             if checks["http"]:        do_http_check(domain)
             if checks["ssl"]:         do_ssl_check(domain, timeout=args.timeout)
             if checks["rbl"]:         do_rbl_check(domain, resolver)

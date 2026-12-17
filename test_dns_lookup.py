@@ -1528,5 +1528,125 @@ class TestSuiteIntegrityTests(unittest.TestCase):
         self.assertEqual(below, [], "these classes never load on a direct run")
 
 
+class ZoneHostsTests(unittest.TestCase):
+    ZONE = """
+@        3600 IN SOA ns1 admin 1 3600 600 86400 300
+@        3600 IN NS    ns1
+@        3600 IN A     192.0.2.1
+ns1      3600 IN A     192.0.2.53
+www      3600 IN CNAME @
+shop     3600 IN CNAME shops.myshopify.com.
+vpn      3600 IN AAAA  2001:db8::1
+*        3600 IN A     192.0.2.1
+_dmarc   3600 IN TXT   "v=DMARC1; p=none"
+s1._domainkey 3600 IN CNAME s1.dkim.test.
+note     3600 IN TXT   "no address here"
+"""
+
+    def test_only_addressable_names_are_kept_with_absolute_values(self):
+        zone = dl.dns.zone.from_text(self.ZONE, origin="example.test")
+        self.assertEqual(dl.zone_hosts(zone), {
+            "www.example.test":  {"CNAME": ["example.test"]},
+            "shop.example.test": {"CNAME": ["shops.myshopify.com"]},
+            "vpn.example.test":  {"AAAA": ["2001:db8::1"]},
+            "ns1.example.test":  {"A": ["192.0.2.53"]},
+        })
+
+
+class FakeVerifyResolver:
+    """Answers from {(name, rtype): [values]}; listed names are NXDOMAIN, the rest NoAnswer."""
+    def __init__(self, answers, nxdomain=()):
+        self.answers, self.nxdomain = answers, nxdomain
+
+    def resolve(self, name, rtype):
+        if name in self.nxdomain:
+            raise dl.dns.resolver.NXDOMAIN()
+        if (str(name), rtype) in self.answers:
+            return self.answers[(str(name), rtype)]
+        raise dl.dns.resolver.NoAnswer()
+
+
+class VerifyHostTests(unittest.TestCase):
+    APEX = {"domain": "example.test", "ips": {"93.184.216.1"}, "org": "Example Ltd", "cdn": set()}
+
+    def verify(self, records, resolver, http=(None, None, [], "refused"),
+               cert=None, body=""):
+        def fake_cert(host, timeout, verify=True):
+            if cert is None:
+                raise dl.ssl.SSLCertVerificationError("no")
+            return cert, "TLSv1.3"
+        with mock.patch.object(dl, "http_check_one", return_value=http), \
+             mock.patch.object(dl, "ssl_get_cert", side_effect=fake_cert), \
+             mock.patch.object(dl, "fetch_body", return_value=body):
+            return dl.verify_host("sub.example.test", records, self.APEX, resolver)
+
+    def test_cname_to_nothing_is_dangling(self):
+        r = FakeVerifyResolver({}, nxdomain={"sub.example.test"})
+        self.assertEqual(self.verify({"CNAME": ["gone.azurewebsites.net"]}, r)[0], "DANGLING")
+
+    def test_provider_unclaimed_page_is_dangling(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        verdict, _ = self.verify({"CNAME": ["x.github.io"]}, r,
+                                 http=("https://sub.example.test", 404,
+                                       [("https://sub.example.test", 404)], None),
+                                 body="<h1>There isn't a GitHub Pages site here.</h1>")
+        self.assertEqual(verdict, "DANGLING")
+
+    def test_private_address_is_internal_and_not_probed(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["10.0.0.5"]})
+        with mock.patch.object(dl, "http_check_one") as http:
+            verdict = dl.verify_host("sub.example.test", {"A": ["10.0.0.5"]}, self.APEX, r)[0]
+        self.assertEqual(verdict, "INTERNAL")
+        http.assert_not_called()
+
+    def test_trusted_certificate_means_owned(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        cert = {"subject": ((("organizationName", "Example Ltd"),),)}
+        verdict, detail = self.verify({"A": ["8.8.4.4"]}, r, cert=cert,
+                                      http=("https://sub.example.test", 200,
+                                            [("https://sub.example.test", 200)], None))
+        self.assertEqual(verdict, "OWNED")
+        self.assertIn("same organisation", detail)
+
+    def test_redirect_to_apex_means_owned(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        chain = [("https://sub.example.test", 301), ("https://example.test/", 200)]
+        verdict, _ = self.verify({"A": ["8.8.4.4"]}, r,
+                                 http=("https://example.test/", 200, chain, None))
+        self.assertEqual(verdict, "OWNED")
+
+    def test_redirect_to_a_lookalike_is_not_owned(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        chain = [("https://sub.example.test", 301), ("https://evilexample.test/", 200)]
+        verdict, _ = self.verify({"A": ["8.8.4.4"]}, r,
+                                 http=("https://evilexample.test/", 200, chain, None))
+        self.assertEqual(verdict, "UNVERIFIED")
+
+    def test_same_network_as_apex_is_likely(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["93.184.216.77"]})
+        self.assertEqual(self.verify({"A": ["93.184.216.77"]}, r)[0], "LIKELY")
+
+    def test_silent_foreign_host_is_dead(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        self.assertEqual(self.verify({"A": ["8.8.4.4"]}, r)[0], "DEAD")
+
+
+class VerifySubdomainsReportTests(unittest.TestCase):
+    def test_no_zone_says_axfr_is_needed(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.do_verify_subdomains("example.test", None, None)
+        self.assertIn("Needs a zone transfer", out.getvalue())
+
+    def test_axfr_hands_back_the_zone(self):
+        zone = mock.Mock(nodes={})
+        with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test"]), \
+             mock.patch.object(dl, "resolve_ips", return_value=["192.0.2.1"]), \
+             mock.patch.object(dl.dns.query, "xfr", return_value="transfer"), \
+             mock.patch.object(dl.dns.zone, "from_xfr", return_value=zone), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertIs(dl.do_axfr("example.test", None), zone)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
