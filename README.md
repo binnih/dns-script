@@ -148,10 +148,10 @@ Needs a working zone transfer, so run it from a host your nameservers allow AXFR
 
 | Verdict | Meaning |
 |---|---|
-| `DANGLING` | CNAME target does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
+| `DANGLING` | CNAME target outside the zone does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
 | `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner |
 | `INTERNAL` | Points to a non-public IP (private, loopback, CGNAT…) — leaks internal addressing. Not probed directly, though the web check uses the system resolver and follows redirects, so split-horizon DNS can still reach internal hosts. |
-| `DEAD` | No address, or nothing answers on 80/443 or the name's own service ports |
+| `DEAD` | No address, a CNAME to a missing name in the zone itself (nobody else can create it), or nothing answers on 80/443 or the name's own service ports |
 | `LIKELY` | Same IP, /24 (/48 for IPv6), or reverse DNS under the domain as the apex |
 | `OWNED` | A trusted certificate covers the exact name, or it redirects to the domain |
 
@@ -164,10 +164,10 @@ Microsoft 365 has customers point these names at its services:
 | `autodiscover` | `autodiscover.outlook.com` | Outlook mail settings |
 | `enterpriseenrollment` | `enterpriseenrollment-s.manage.microsoft.com` | Intune device enrollment |
 | `enterpriseregistration` | `enterpriseregistration.windows.net` | Entra device registration |
-| `msoid` | `clientconfig.microsoftonline-p.net` | Sign-in routing |
+| `msoid` | `clientconfig.microsoftonline-p.net` (China: `clientconfig.partner.microsoftonline.cn`) | Sign-in routing |
 | `lyncdiscover`, `sip` | `*.online.lync.com` | Skype for Business / Teams |
 
-When one of them is a CNAME to Microsoft, the script asks Microsoft (`login.microsoftonline.com/getuserrealm.srf`) whether the domain it serves (`eu.example.com` for `autodiscover.eu.example.com`) is verified in a Microsoft 365 tenant: yes is `OWNED`, no is `UNVERIFIED` (a stale record left after leaving Microsoft 365). This sends the domain name to Microsoft. A target Microsoft no longer serves (the `online.lync.com` names, since Skype for Business Online was retired) is `DEAD` with a note to remove the record, not `DANGLING`: it sits in Microsoft's own zone, so nobody else can claim it.
+When one of them is a CNAME to Microsoft, the script asks Microsoft (`login.microsoftonline.com/getuserrealm.srf`) whether the domain it serves (`eu.example.com` for `autodiscover.eu.example.com`) is verified in a Microsoft 365 tenant: yes is `OWNED`, no is `UNVERIFIED` (a stale record left after leaving Microsoft 365). This sends the domain name to Microsoft. A target Microsoft no longer serves (the `online.lync.com` names, since Skype for Business Online was retired) is `DEAD` with a note to remove the record, not `DANGLING`: it sits in Microsoft's own zone, so nobody else can claim it. A China (21Vianet) `msoid` is `LIKELY`: Microsoft's global lookup does not know those tenants.
 
 `autoconfig` is where Thunderbird and other mail clients look up mail settings (`/mail/config-v1.1.xml`). When it serves one, the report lists the mail servers it names, and says so when the file does not list the domain.
 

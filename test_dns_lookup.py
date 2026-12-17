@@ -1584,6 +1584,12 @@ class VerifyHostTests(unittest.TestCase):
         r = FakeVerifyResolver({}, nxdomain={"sub.example.test"})
         self.assertEqual(self.verify({"CNAME": ["gone.azurewebsites.net"]}, r)[0], "DANGLING")
 
+    def test_missing_target_inside_the_zone_is_dead_not_a_takeover(self):
+        r = FakeVerifyResolver({}, nxdomain={"sub.example.test"})
+        verdict, detail = self.verify({"CNAME": ["old-shop.example.test"]}, r)
+        self.assertEqual(verdict, "DEAD")
+        self.assertIn("does not exist in this zone", detail)
+
     def test_provider_unclaimed_page_is_dangling(self):
         r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
         verdict, _ = self.verify({"CNAME": ["x.github.io"]}, r,
@@ -1801,6 +1807,12 @@ class MicrosoftNamesTests(unittest.TestCase):
         verdict, detail = self.verify_name(fqdn, "Managed", ("webdir.online.lync.com",), r)
         self.assertEqual(verdict, "DEAD")
         self.assertIn("remove the record", detail)
+
+    def test_china_msoid_is_likely_without_asking_microsoft(self):
+        verdict, detail = self.run_name("msoid", "clientconfig.partner.microsoftonline.cn", "Unknown")
+        self.assertEqual(verdict, "LIKELY")
+        self.assertIn("21Vianet", detail)
+        self.realm.assert_not_called()
 
     def test_name_pointing_elsewhere_does_not_ask_microsoft(self):
         self.run_name("enterpriseenrollment", "mdm.other-vendor.test", "Managed")

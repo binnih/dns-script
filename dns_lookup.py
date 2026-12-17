@@ -1488,7 +1488,8 @@ M365_NAMES = {
     "autodiscover":           (r"(^|\.)outlook\.com$", "Microsoft 365 autodiscover"),
     "enterpriseenrollment":   (r"(^|\.)manage(-beta)?\.microsoft\.com$", "Intune enrollment"),
     "enterpriseregistration": (r"(^|\.)enterpriseregistration\.windows\.net$", "Entra device registration"),
-    "msoid":                  (r"(^|\.)microsoftonline-p\.net$", "Microsoft 365 sign-in (msoid)"),
+    "msoid":                  (r"(^|\.)(microsoftonline-p\.net|partner\.microsoftonline\.cn)$",
+                               "Microsoft 365 sign-in (msoid)"),
     "lyncdiscover":           (r"(^|\.)online\.lync\.com$", "Skype/Teams discovery"),
     "sip":                    (r"(^|\.)online\.lync\.com$", "Skype/Teams SIP"),
 }
@@ -1651,6 +1652,9 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         if m365:
             # The target is in Microsoft's own zone, so nobody else can claim it.
             return "DEAD", f"{m365[1]} CNAME → {cnames[0]}, which Microsoft no longer serves; remove the record"
+        if under(cnames[0], domain):
+            # Only the zone's owner can create the missing name, so no takeover.
+            return "DEAD", f"CNAME → {cnames[0]} does not exist in this zone; remove or fix the record"
         return "DANGLING", f"CNAME → {cnames[0]} does not resolve (takeover risk)"
     if not ips:
         return "DEAD", "no A/AAAA address"
@@ -1659,6 +1663,9 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         # Not probed directly: connecting would reach into the network this runs from.
         return "INTERNAL", f"private address {private[0]} in public DNS"
 
+    if m365 and any(c.endswith(".microsoftonline.cn") for c in cnames):
+        # Microsoft's global lookup does not know China tenants, so it cannot vouch.
+        return "LIKELY", f"{m365[1]} for Microsoft 365 China (21Vianet); not checked with Microsoft"
     if m365:
         realm = m365_realm(mail_domain, timeout)
         if realm in ("Managed", "Federated"):
