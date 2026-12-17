@@ -2448,7 +2448,7 @@ def build_resolver(nameserver=None, timeout=5.0):
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
-def parse_args():
+def build_parser():
     p = argparse.ArgumentParser(
         description="Comprehensive DNS lookup tool",
         formatter_class=argparse.RawTextHelpFormatter,
@@ -2530,7 +2530,7 @@ def parse_args():
                    help="Compare DNS records of two domains side by side")
     p.add_argument("--init-config",     action="store_true",
                    help=f"Create default config file at {CONFIG_PATH}")
-    return p.parse_args()
+    return p
 
 
 def to_ascii_domain(name):
@@ -2576,7 +2576,8 @@ class Tee:
 
 
 def main():
-    args = parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
 
     # Load and apply config file (CLI flags override)
     # Apply to a copy, so a bad value leaves none of the config half-applied.
@@ -2612,7 +2613,10 @@ def main():
     domains = list(dict.fromkeys(a for a in map(to_ascii_domain, domains) if a))
 
     if not domains and not args.compare and not args.init_config and not args.mail_headers:
-        print(f"{C.RED}Error: provide at least one domain or use -f <file>{C.RESET}")
+        parser.print_help()
+        if len(sys.argv) == 1:
+            sys.exit(0)  # bare run: help is the answer, not an error
+        print(f"\n{C.RED}Error: provide at least one domain or use -f <file>{C.RESET}")
         sys.exit(1)
 
     types = [t.upper() for t in args.records]

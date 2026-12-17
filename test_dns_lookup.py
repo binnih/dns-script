@@ -1081,3 +1081,24 @@ class SummaryMissingTypesTests(unittest.TestCase):
             row = dl.collect_summary_row("example.test", {"MX": {"status": "noanswer"}}, R(), 1)
         self.assertEqual(row["a"], "192.0.2.7")
         self.assertEqual(row["rbl"], "clean")
+
+
+class NoDomainHelpTests(unittest.TestCase):
+    def run_main(self, argv):
+        out = io.StringIO()
+        with mock.patch.object(dl.sys, "argv", ["dns_lookup.py"] + argv), \
+             mock.patch.object(dl, "load_config", return_value=configparser.ConfigParser()), \
+             contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            dl.main()
+        return ctx.exception.code, out.getvalue()
+
+    def test_bare_run_prints_help(self):
+        code, out = self.run_main([])
+        self.assertEqual(code, 0)
+        self.assertIn("usage:", out)
+
+    def test_flags_without_domain_print_help_and_error(self):
+        code, out = self.run_main(["--ssl"])
+        self.assertEqual(code, 1)
+        self.assertIn("usage:", out)
+        self.assertIn("provide at least one domain", out)
