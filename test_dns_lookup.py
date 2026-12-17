@@ -1938,6 +1938,16 @@ class MailProviderNoteTests(unittest.TestCase):
             self.assertEqual(self.note("autoconfig.reginn.test", ["autoconfig.hoster.test"], [mx]),
                              "", mx)
 
+    def test_more_filters_are_known(self):
+        for mx in ("mxa-canary.global.inbound.cf-emailsecurity.net.", "eu1-smtp-mx1.titanhq.com.",
+                   "zix.com.1.0001.arsmtp.com.", "filter10.antispamcloud.com."):
+            self.assertEqual(self.note("autoconfig.reginn.test", ["autoconfig.hoster.test"], [mx]),
+                             "", mx)
+
+    def test_microsoft_new_mx_domain_is_the_same_provider_as_outlook(self):
+        self.assertEqual(self.note("autodiscover.reginn.test", ["autodiscover.outlook.com"],
+                                   ["reginn-test.d-v1.mx.microsoft."]), "")
+
     def test_silent_host_says_where_it_points(self):
         fqdn = "autoconfig.reginn.test"
         r = FakeVerifyResolver({(fqdn, "A"): ["185.112.145.56"],

@@ -1503,12 +1503,32 @@ M365_NAMES = {
 REALM_HOSTS = ("login.microsoftonline.com", "login.microsoftonline.us")
 
 # Mail filtering services: an MX here hides where the mail is really read.
+# Each host was seen live 2026-12-17, most in the vendor's own MX.
 MAIL_FILTERS = {
-    "mimecast.com", "mimecast.co.za", "pphosted.com", "ppe-hosted.com",
-    "barracudanetworks.com", "antispameurope.com",
-    "sophos.com", "trendmicro.com", "trendmicro.eu", "mailcontrol.com",
-    "messagelabs.com", "iphmx.com",
+    "mimecast.com", "mimecast.co.za",             # Mimecast
+    "pphosted.com", "ppe-hosted.com",             # Proofpoint, Proofpoint Essentials
+    "barracudanetworks.com",                      # Barracuda
+    "antispameurope.com",                         # Hornetsecurity
+    "sophos.com",                                 # Sophos
+    "trendmicro.com", "trendmicro.eu",            # Trend Micro
+    "mailcontrol.com",                            # Forcepoint
+    "messagelabs.com",                            # Symantec / Broadcom
+    "iphmx.com",                                  # Cisco Secure Email
+    "titanhq.com",                                # SpamTitan
+    "antispamcloud.com", "spamexperts.com",       # SpamExperts
+    "mtaroutes.com",                              # N-able Mail Assure
+    "arsmtp.com",                                 # AppRiver / Zix (OpenText)
+    "cf-emailsecurity.net", "mxrecord.io",        # Cloudflare Email Security (Area 1)
+    "mailchannels.net",                           # MailChannels
+    "shield.security",                            # Mailprotector
+    "email-protect.gosecure.net",                 # GoSecure (EdgeWave)
+    "ik2.com", "ik2.io",                          # MX Guarddog
+    "securence.com",                              # Securence
+    "fortimailcloud.com",                         # FortiMail Cloud
 }
+# MX sites that are the same provider as another site: Microsoft 365 is
+# moving MX from mail.protection.outlook.com to <tenant>.mx.microsoft.
+SAME_PROVIDER = {"mx.microsoft": "outlook.com"}
 # Names mail clients look up settings at, and then send passwords to.
 CREDENTIAL_CLIENTS = {"autodiscover": "Outlook", "autoconfig": "Thunderbird"}
 
@@ -1669,7 +1689,7 @@ def mail_provider_note(fqdn, cnames, resolver):
     # Full hostnames, not site(): mimecast.co.za would shrink to co.za.
     if any(h.endswith("." + f) for h in hosts for f in MAIL_FILTERS):
         return ""
-    mx = {site(h) for h in hosts}
+    mx = {SAME_PROVIDER.get(site(h), site(h)) for h in hosts}
     target = site(cnames[0])
     if not mx or target in mx:
         return ""
