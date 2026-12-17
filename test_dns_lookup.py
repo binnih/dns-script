@@ -1102,3 +1102,76 @@ class NoDomainHelpTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("usage:", out)
         self.assertIn("provide at least one domain", out)
+
+
+class WhoisExpiryTests(unittest.TestCase):
+    def test_zone_aware_expiry_still_counts_days(self):
+        from datetime import datetime, timedelta, timezone
+        exp = datetime.now(timezone.utc) + timedelta(days=10, hours=1)
+        w = mock.Mock(registrar="R", creation_date=None, updated_date=None,
+                      expiration_date=exp, status=None, name_servers=[])
+        fake = mock.Mock(whois=mock.Mock(return_value=w))
+        out = io.StringIO()
+        with mock.patch.object(dl, "WHOIS_AVAILABLE", True), \
+             mock.patch.object(dl, "pywhois", fake, create=True), \
+             mock.patch.object(dl.C, "RED", "<R>"), contextlib.redirect_stdout(out):
+            dl.do_whois("example.test")
+        self.assertIn("(10 days)", out.getvalue())
+        self.assertIn("<R>", out.getvalue())
+
+
+class PropagationGeoTests(unittest.TestCase):
+    def run_prop(self, answers):
+        labels = [(f"R{i}", f"192.0.2.{i}") for i in range(len(answers))]
+        lookup = dict(zip([l for l, _ in labels], answers))
+        out = io.StringIO()
+        with mock.patch.object(dl, "get_resolver_list", return_value=labels), \
+             mock.patch.object(dl, "propagation_query",
+                               side_effect=lambda label, ip, d, t, to: (label, lookup[label], None)), \
+             contextlib.redirect_stdout(out):
+            dl.do_propagation("example.test", ["A"], None)
+        return out.getvalue()
+
+    def test_location_based_answers_are_not_failures(self):
+        out = self.run_prop([["1.1.1.1"], ["2.2.2.2"], ["3.3.3.3"], ["4.4.4.4"]])
+        self.assertIn("vary by location", out)
+        self.assertNotIn("✘", out)
+
+    def test_one_odd_answer_is_still_a_mismatch(self):
+        out = self.run_prop([["1.1.1.1"], ["1.1.1.1"], ["1.1.1.1"], ["9.9.9.9"]])
+        self.assertIn("✘", out)
+        self.assertNotIn("vary by location", out)
+
+
+class GmailDkimHeaderTests(unittest.TestCase):
+    def test_header_i_names_the_signer(self):
+        hdr = ("Authentication-Results: mx.google.com;\n"
+               "       dkim=pass header.i=@example.com header.s=sel1 header.b=AbCd;\n"
+               "       dkim=fail header.d=other.test header.s=s2;\n"
+               "       spf=pass smtp.mailfrom=a@example.com\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.do_mail_headers(hdr, None)
+        self.assertIn("DKIM    pass  (d=example.com)", out.getvalue())
+        self.assertIn("DKIM    fail  (d=other.test)", out.getvalue())
+
+
+class SummarySslTests(unittest.TestCase):
+    def ssl_cell(self, not_after):
+        def fake(d, timeout, verify=True):
+            if verify:
+                raise dl.ssl.SSLCertVerificationError("bad")
+            return {"notAfter": not_after}, "TLSv1.3"
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=fake), \
+             mock.patch.object(dl, "http_check_one", side_effect=OSError), \
+             mock.patch.object(dl, "dmarc_lookup", return_value=([], "example.test")), \
+             mock.patch.object(dl, "check_dkim", return_value=([], [], [], [], None)), \
+             mock.patch.object(dl, "dkim_namespace_state", return_value="unknown"), \
+             mock.patch.object(dl, "query_domain", return_value={}):
+            return dl.collect_summary_row("example.test", {}, None, 1)["ssl"]
+
+    def test_expired_shows_negative_days(self):
+        self.assertTrue(self.ssl_cell("Jan  1 00:00:00 2020 GMT").startswith("-"))
+
+    def test_untrusted_but_valid_dates(self):
+        self.assertEqual(self.ssl_cell("Jan  1 00:00:00 2099 GMT"), "untrusted")

@@ -374,7 +374,8 @@ def do_whois(domain):
         try:
             exp_dt = w.expiration_date
             if isinstance(exp_dt, list): exp_dt = exp_dt[0]
-            days_left = (exp_dt - datetime.now()).days
+            # python-whois may return zone-aware dates; a naive now() can't subtract them.
+            days_left = (exp_dt - datetime.now(exp_dt.tzinfo)).days
             if days_left < 30:   exp_color = C.RED
             elif days_left < 90: exp_color = C.YELLOW
             expires = f"{expires}  ({days_left} days)"
@@ -1505,7 +1506,12 @@ def do_propagation(domain, types, resolver, timeout=5.0):
         answer_strs = [
             tuple(sorted(v)) for v, e in results.values() if e is None and v
         ]
-        consensus_vals = set(Counter(answer_strs).most_common(1)[0][0]) if answer_strs else set()
+        top = Counter(answer_strs).most_common(1)
+        consensus_vals = set(top[0][0]) if top else set()
+        # No answer shared by more than half: geo-DNS/CDN hands out IPs by
+        # location, so a difference there is expected, not a propagation fault.
+        varies = bool(top) and top[0][1] * 2 <= len(answer_strs)
+        miss_col = C.YELLOW if varies else C.RED
 
         for label, ip in resolvers:
             vals, err = results.get(label, ([], "no result"))
@@ -1515,13 +1521,15 @@ def do_propagation(domain, types, resolver, timeout=5.0):
                 print(f"  {C.DIM}{label_str}{C.RESET}  {color}{err}{C.RESET}")
             else:
                 match = set(vals) == consensus_vals
-                indicator = f"{C.GREEN}✔{C.RESET}" if match else f"{C.RED}✘{C.RESET}"
+                indicator = f"{C.GREEN}✔{C.RESET}" if match else f"{miss_col}{'~' if varies else '✘'}{C.RESET}"
                 val_str = ", ".join(vals) if vals else "—"
                 if len(val_str) > 70: val_str = val_str[:67] + "..."
-                col = C.GREEN if match else C.RED
+                col = C.GREEN if match else miss_col
                 print(f"  {C.DIM}{label_str}{C.RESET}  {indicator}  {col}{val_str}{C.RESET}")
 
-        if consensus_vals:
+        if varies:
+            print(f"  {warn('Answers vary by location (geo-DNS/CDN) — differences are expected')}")
+        elif consensus_vals:
             cs = ", ".join(sorted(consensus_vals))
             if len(cs) > 100: cs = cs[:97] + "..."
             print(f"  {C.DIM}  consensus: {cs}{C.RESET}")
@@ -1579,11 +1587,18 @@ def do_mail_headers(raw_headers=None, resolver=None):
                 print(f"  {col}SPF     {r}{C.RESET}")
 
             # DKIM
-            for m in re.finditer(r"dkim=(\S+)[^;]*?header\.d=(\S+)", block, re.IGNORECASE):
-                r = m.group(1).lower().rstrip(";")
-                d = m.group(2).rstrip(";")
+            # One result per ";" part. Gmail names the signer with header.i=@dom,
+            # most others with header.d=dom.
+            for part in block.split(";"):
+                m = re.search(r"\bdkim=(\w+)", part, re.IGNORECASE)
+                if not m:
+                    continue
+                d = (re.search(r"header\.d=(\S+)", part, re.IGNORECASE)
+                     or re.search(r"header\.i=\S*@(\S+)", part, re.IGNORECASE))
+                signer = d.group(1) if d else "?"
+                r = m.group(1).lower()
                 col = C.GREEN if r == "pass" else C.RED
-                print(f"  {col}DKIM    {r}  (d={d}){C.RESET}")
+                print(f"  {col}DKIM    {r}  (d={signer}){C.RESET}")
 
             # DMARC
             dmarc = re.search(r"dmarc=(\S+)", block, re.IGNORECASE)
@@ -1699,7 +1714,7 @@ def print_summary_table(summary_rows):
         cdn      = row.get("cdn",      "—")[:col_cdn]
 
         def ssl_color(v):
-            if v.startswith("ERR") or v == "—": return C.RED
+            if v.startswith("ERR") or v in ("—", "untrusted"): return C.RED
             try:
                 d = int(v.rstrip("d"))
                 return C.RED if d < 14 else (C.YELLOW if d < 30 else C.GREEN)
@@ -1778,6 +1793,15 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
         cert, _ = ssl_get_cert(domain, timeout, verify=True)
         days = cert_days_left(cert.get("notAfter", ""))
         row["ssl"] = f"{days}d" if days is not None else "ERR"
+    except ssl.SSLCertVerificationError:
+        # Reachable but not trusted: expired shows as negative days, so it
+        # can be told apart from self-signed/wrong-name ("untrusted").
+        try:
+            cert, _ = ssl_get_cert(domain, timeout, verify=False)
+            days = cert_days_left(cert.get("notAfter", ""))
+            row["ssl"] = f"{days}d" if days is not None and days < 0 else "untrusted"
+        except Exception:
+            row["ssl"] = "ERR"
     except Exception:
         row["ssl"] = "ERR"
 
@@ -2323,8 +2347,8 @@ def do_compare(domain_a, domain_b, types, resolver):
 
     # Header box
     print(f"\n{C.BOLD}{C.CYAN}┌{'─' * (total_width + 2)}┐{C.RESET}")
-    da = domain_a[:col]
-    db = domain_b[:col]
+    da = display_name(domain_a)[:col]
+    db = display_name(domain_b)[:col]
     left  = f"  {C.WHITE}{da}{C.CYAN}"
     right = f"  {C.WHITE}{db}{C.CYAN}"
     sep   = f"{C.CYAN}│{C.RESET}"

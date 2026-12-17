@@ -142,7 +142,7 @@ Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM
 Attempts AXFR against every NS. A successful transfer is flagged as a security risk and the returned records are dumped. Refused = pass.
 
 ### HTTP / HTTPS (`--http`)
-HEAD request to both `https://` and `http://`, manually follows the full redirect chain, prints each hop with its status code.
+HEAD request to both `https://` and `http://` (retried with GET if the server answers HEAD with 405/501), manually follows the full redirect chain, prints each hop with its status code.
 
 ### SSL / TLS (`--ssl`)
 Connects to port 443 and inspects the certificate: negotiated TLS protocol version, expiry (colour-coded), issuer, SANs, domain-match check, and self-signed detection. Also reports whether the certificate is trusted by validating the chain (flagging expired, self-signed, or hostname-mismatch certs).
@@ -169,10 +169,10 @@ Probes 50+ common subdomains (`www`, `mail`, `api`, `vpn`, `admin`, `staging`, `
 Measures A record query response time across 6 public resolvers plus authoritative nameservers. Displays an ASCII bar chart — green <100ms, yellow <250ms, red >250ms.
 
 ### Propagation check (`--propagation`)
-Queries 6 public resolvers + authoritative NS in parallel and compares answers to consensus. Mismatches highlighted in red. Defaults to A/AAAA/MX/NS; use `-r` to specify types.
+Queries 6 public resolvers + authoritative NS in parallel and compares answers to consensus. Mismatches highlighted in red. When no answer is shared by more than half the servers, the domain almost certainly hands out IPs by location (geo-DNS/CDN), so differences are shown in yellow with a note instead. Defaults to A/AAAA/MX/NS; use `-r` to specify types.
 
 ### DNSSEC validation (`--dnssec`)
-Checks for DS record at parent zone, DNSKEY records (KSK/ZSK count), RRSIG coverage, and queries Google's validating resolver for the AD (Authenticated Data) flag to confirm the full chain of trust.
+Checks for DS record at parent zone, DNSKEY records (KSK/ZSK count), RRSIG coverage, and asks a validating resolver for the AD (Authenticated Data) flag to confirm the full chain of trust — the `--resolver` you gave, else Google's 8.8.8.8. For a subdomain, DS and DNSKEY are checked at the zone it belongs to.
 
 ### Reverse DNS consistency (`--rdns`)
 For each A record IP: looks up the PTR record, forward-confirms the PTR hostname resolves back to the same IP, and checks whether the PTR matches the queried domain. Mismatches are a common cause of mail rejection.
@@ -181,13 +181,13 @@ For each A record IP: looks up the PTR record, forward-confirms the PTR hostname
 Checks for AAAA records on the domain, AAAA records on each MX host, and PTR records for all IPv6 addresses.
 
 ### Bulk summary table (`--summary`)
-After processing all domains, prints a compact one-line-per-domain table showing A record, SSL days remaining, HTTP status, DMARC policy, RBL status, and CDN/hosting provider. Colour-coded for quick scanning. Most useful with `-f domains.txt`.
+After processing all domains, prints a compact one-line-per-domain table showing A record, SSL days remaining (negative when expired, `untrusted` for self-signed or wrong-name certificates), HTTP status, DMARC policy (`*` = inherited from the parent domain), DKIM selector found, RBL status, and CDN/hosting provider. Colour-coded for quick scanning. Most useful with `-f domains.txt`.
 
 ### Watch mode (`--watch N`)
 Re-queries every N seconds and prints only what changed — added values in green, removed in red. First run shows full results; subsequent runs show diffs only. Ctrl+C to stop.
 
 ### Compare mode (`--compare A B`)
-Queries two domains and prints a side-by-side table for all record types. Identical values are dimmed; values unique to one side are highlighted in red. A summary line lists which types differ. The table auto-sizes to the terminal width.
+Queries two domains and prints a side-by-side table for all record types. Identical values are green; values unique to one side are highlighted in red. A summary line lists which types differ. The table auto-sizes to the terminal width.
 
 ### Config file (`--init-config`)
 Creates `~/.dns_lookup.conf` with commented defaults. Edit it to set a preferred resolver, default timeout, always-on checks, and extra RBL/subdomain lists. CLI flags always override config values.
@@ -280,17 +280,18 @@ python3 dns_lookup.py --init-config
 python3 -m unittest discover
 ```
 
-Covers the record-parsing logic — TXT string joining, DKIM record
-classification, SPF and DMARC parsing, RBL response codes, and the JSON field
-mapping. No network access, so the suite runs in milliseconds. These are the
-functions where the bugs have historically been, and the suite is verified to
-fail if any of them is reintroduced.
+Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
+parsing and the DMARC parent fallback, RBL responses, CDN ranges, AXFR and
+SSL verdicts, redirects, email headers, wildcard handling, watch diffs, the
+summary columns, config handling and IDN names. DNS and network calls are
+faked, so the suite needs no network and runs in well under a second.
 
 ---
 
 ## Notes
 
-- If a domain does not exist (NXDOMAIN), remaining record type lookups are skipped since there is nothing to query.
+- All record types for a domain are queried at once, so an unreachable resolver costs one timeout per domain, not one per type.
+- Domains with non-ASCII letters (`ísland.is`) are converted to punycode (`xn--sland-ysa.is`) for every check; headers show both forms.
 - Propagation, RBL, subdomain, port scan, and timing checks run in parallel for speed.
 - `--resolver` accepts both IPs and hostnames (e.g. `ns1-37.azure-dns.com`).
 - `--mail-headers` reads from stdin — pipe a file or paste interactively.
