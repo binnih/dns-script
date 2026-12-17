@@ -2367,76 +2367,104 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
 
 # ── DNSSEC validation ─────────────────────────────────────────────────────────
 
+def dnssec_resolver(ns, lifetime):
+    """A resolver on ns with Checking Disabled (CD), so broken signatures still
+    let us read the DS and DNSKEY records and say what is wrong with them."""
+    r = dns.resolver.Resolver(configure=False)
+    r.nameservers = [ns]
+    r.lifetime = lifetime
+    r.set_flags(dns.flags.RD | dns.flags.CD)
+    return r
+
+
+def dnssec_query(name, ns, timeout, cd=False):
+    """Ask ns for name's A records with DNSSEC data; returns the response."""
+    req = dns.message.make_query(name, dns.rdatatype.A, want_dnssec=True)
+    req.flags |= dns.flags.AD | (dns.flags.CD if cd else 0)
+    resp, _ = dns.query.udp_with_fallback(req, ns, timeout=timeout)
+    return resp
+
+
 def do_dnssec(domain, resolver, ad_server=None):
     print_section_header("DNSSEC VALIDATION", C.MAGENTA)
 
-    # DS and DNSKEY exist only at the top of a zone, never at www.example.com.
+    # Whether a zone is signed is best judged by a resolver that actually
+    # validates. Honour --resolver when the user named one, since then they
+    # are testing that resolver; otherwise ask a known validating one,
+    # because many system and corporate resolvers do not validate.
+    ns = ad_server or "8.8.8.8"
+    timeout = resolver.lifetime
     try:
-        zone = str(dns.resolver.zone_for_name(domain, resolver=resolver)).rstrip(".")
+        resp = dnssec_query(domain, ns, timeout)
+    except Exception as e:
+        print(f"  {fail(f'{ns} did not answer: {e} — try another --resolver')}")
+        return
+    if resp.rcode() == dns.rcode.NXDOMAIN:
+        print(f"  {fail(f'{domain} does not exist (NXDOMAIN)')}")
+        return
+
+    # DS and DNSKEY exist only at the top of a zone, never at www.example.com.
+    cd = dnssec_resolver(ns, timeout)
+    try:
+        zone = str(dns.resolver.zone_for_name(domain, resolver=cd)).rstrip(".")
     except Exception:
         zone = domain
     if zone != domain:
         print(f"  {C.DIM}  {domain} is inside zone {zone} — checking the zone's keys{C.RESET}")
 
-    # Check DS record at parent
-    ds_found = False
+    ds_found = dnskey_found = False
     try:
-        ds_ans = resolver.resolve(zone, "DS")
-        ds_found = True
-        print(f"  {ok(f'DS record found at parent zone')}")
-        for r in ds_ans:
-            print(f"  {C.DIM}  tag={r.key_tag}  alg={r.algorithm}  digest_type={r.digest_type}{C.RESET}")
-    except dns.resolver.NoAnswer:
-        print(f"  {fail('No DS record — DNSSEC not delegated by parent')}")
-    except dns.resolver.NXDOMAIN:
-        print(f"  {fail('NXDOMAIN — domain does not exist')}")
-    except Exception as e:
-        print(f"  {info(f'DS lookup: {e}')}")
-
-    # Check DNSKEY
-    dnskey_found = False
-    try:
-        dnskey_ans = resolver.resolve(zone, "DNSKEY")
-        dnskey_found = True
-        ksks = [r for r in dnskey_ans if r.flags & 0x0001]  # SEP bit = KSK
-        zsks = [r for r in dnskey_ans if not (r.flags & 0x0001)]
-        print(f"  {ok(f'DNSKEY records found: {len(ksks)} KSK, {len(zsks)} ZSK')}")
-    except dns.resolver.NoAnswer:
-        print(f"  {fail('No DNSKEY records — zone not signed')}")
-    except Exception as e:
-        print(f"  {info(f'DNSKEY lookup: {e}')}")
-
-    # Check RRSIG on A record
-    try:
-        rrsig_ans = resolver.resolve(domain, "RRSIG")
-        covered = [str(r.type_covered) for r in rrsig_ans]
-        covered_str = ", ".join(covered[:6])
-        print(f"  {ok(f'RRSIG found covering: {covered_str}')}")
-    except Exception:
-        # RRSIG may not be directly queryable on all resolvers — try A with DO bit
+        for r in cd.resolve(zone, "DS"):
+            ds_found = True
+            print(f"  {C.DIM}  DS     tag={r.key_tag}  alg={r.algorithm}  digest_type={r.digest_type}{C.RESET}")
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         pass
-
-    # Try AD flag via a validating resolver
-    try:
-        # Whether a zone is signed is best judged by a resolver that actually
-        # validates. Honour --resolver when the user named one, since then they
-        # are testing that resolver; otherwise ask a known validating one,
-        # because many system and corporate resolvers do not validate. Either
-        # way, name the server that answered.
-        ns = ad_server or "8.8.8.8"
-        req = dns.message.make_query(domain, dns.rdatatype.A, want_dnssec=True)
-        req.flags |= dns.flags.AD
-        resp = dns.query.udp(req, ns, timeout=resolver.lifetime)
-        ad_set = bool(resp.flags & dns.flags.AD)
-        if ad_set:
-            print(f"  {ok(f'AD (Authenticated Data) flag set — chain of trust validated by {ns}')}")
-        else:
-            if ds_found and dnskey_found:
-                print(f"  {warn('AD flag not set — records exist but chain may be broken or resolver does not validate')}")
-            else:
-                print(f"  {fail('AD flag not set — DNSSEC not fully configured')}")
     except Exception as e:
-        print(f"  {info(f'AD flag check: {e}')}")
+        print(f"  {info(f'DS lookup failed: {e}')}")
+    try:
+        keys = cd.resolve(zone, "DNSKEY")
+        dnskey_found = True
+        ksks = sum(1 for r in keys if r.flags & 0x0001)  # SEP bit = KSK
+        print(f"  {C.DIM}  DNSKEY {ksks} KSK, {len(keys) - ksks} ZSK{C.RESET}")
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+        pass
+    except Exception as e:
+        print(f"  {info(f'DNSKEY lookup failed: {e}')}")
+
+    if not ds_found and not dnskey_found:
+        print(f"  {warn(f'{zone} is not signed — DNSSEC is not in use (optional; it guards against forged answers)')}")
+        return
+    if not ds_found:
+        print(f"  {warn('Zone is signed but the parent has no DS record — nobody validates it; add the DS at the registrar')}")
+        return
+    if not dnskey_found:
+        print(f"  {fail('BROKEN: the parent has a DS record but the zone has no DNSKEY — validating resolvers will fail to resolve it')}")
+        return
+    print(f"  {ok('DS at the parent and DNSKEY in the zone')}")
+
+    if resp.rcode() == dns.rcode.SERVFAIL:
+        # SERVFAIL that goes away with CD means the signatures failed to validate.
+        try:
+            unchecked = dnssec_query(domain, ns, timeout, cd=True).rcode() != dns.rcode.SERVFAIL
+        except Exception:
+            unchecked = False
+        if unchecked:
+            print(f"  {fail(f'BROKEN: signatures fail validation at {ns} — users of validating resolvers cannot reach {domain}')}")
+        else:
+            print(f"  {fail(f'{ns} answers SERVFAIL even without validation — a nameserver problem, not DNSSEC')}")
+        return
+
+    # Signatures arrive with the answer, or with the denial when there is no A.
+    for rrset in resp.answer + resp.authority:
+        if rrset.rdtype == dns.rdatatype.RRSIG:
+            for sig in rrset:
+                expires = datetime.fromtimestamp(sig.expiration, timezone.utc).strftime("%Y-%m-%d")
+                print(f"  {C.DIM}  RRSIG  covers {dns.rdatatype.to_text(sig.type_covered)}  "
+                      f"alg={sig.algorithm}  expires {expires}{C.RESET}")
+    if resp.flags & dns.flags.AD:
+        print(f"  {ok(f'AD (Authenticated Data) flag set — chain of trust validated by {ns}')}")
+    else:
+        print(f"  {warn(f'AD flag not set — {ns} may not validate DNSSEC')}")
 
 
 # ── Port scan ─────────────────────────────────────────────────────────────────

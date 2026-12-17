@@ -991,22 +991,79 @@ class DmarcLookupTests(unittest.TestCase):
         self.assertEqual(self.lookup("mail.example.test", {}), ([], "mail.example.test"))
 
 
-class DnssecZoneTests(unittest.TestCase):
-    def test_subdomain_checks_keys_at_the_zone(self):
+class DnssecTests(unittest.TestCase):
+    """Verdicts of --dnssec, with the validating resolver faked."""
+
+    def run_check(self, domain="example.test", rcode="NOERROR", cd_rcode="NOERROR",
+                  ad=True, zone="example.test", records=("DS", "DNSKEY")):
         asked = []
 
-        class R:
-            lifetime = 1
+        class CD:
             def resolve(self, name, rtype):
                 asked.append((name, rtype))
-                raise dl.dns.resolver.NoAnswer()
+                if rtype not in records:
+                    raise dl.dns.resolver.NoAnswer()
+                if rtype == "DS":
+                    return [mock.Mock(key_tag=1, algorithm=13, digest_type=2)]
+                return [mock.Mock(flags=257), mock.Mock(flags=256)]
 
-        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="ietf.org."), \
-             mock.patch.object(dl.dns.query, "udp", side_effect=OSError), \
-             contextlib.redirect_stdout(io.StringIO()):
-            dl.do_dnssec("www.ietf.org", R())
+        def query(name, ns, timeout, cd=False):
+            resp = dl.dns.message.make_response(dl.dns.message.make_query(name, "A"))
+            resp.set_rcode(dl.dns.rcode.from_text(cd_rcode if cd else rcode))
+            if ad:
+                resp.flags |= dl.dns.flags.AD
+            return resp
+
+        out = io.StringIO()
+        with mock.patch.object(dl, "dnssec_query", side_effect=query), \
+             mock.patch.object(dl, "dnssec_resolver", return_value=CD()), \
+             mock.patch.object(dl.dns.resolver, "zone_for_name", return_value=zone + "."), \
+             contextlib.redirect_stdout(out):
+            dl.do_dnssec(domain, mock.Mock(lifetime=1))
+        return out.getvalue(), asked
+
+    def test_validated_zone(self):
+        self.assertIn("chain of trust validated", self.run_check()[0])
+
+    def test_subdomain_checks_keys_at_the_zone(self):
+        _, asked = self.run_check(domain="www.ietf.org", zone="ietf.org")
         self.assertIn(("ietf.org", "DS"), asked)
         self.assertIn(("ietf.org", "DNSKEY"), asked)
+
+    def test_servfail_that_cd_clears_is_broken_dnssec(self):
+        out, _ = self.run_check(rcode="SERVFAIL", ad=False)
+        self.assertIn("BROKEN: signatures fail validation", out)
+
+    def test_servfail_without_validation_is_not_blamed_on_dnssec(self):
+        out, _ = self.run_check(rcode="SERVFAIL", cd_rcode="SERVFAIL", ad=False)
+        self.assertIn("not DNSSEC", out)
+
+    def test_missing_domain_stops_before_climbing(self):
+        out, asked = self.run_check(domain="gone.test", rcode="NXDOMAIN")
+        self.assertIn("does not exist", out)
+        self.assertEqual(asked, [])
+
+    def test_unsigned_zone_is_one_warning(self):
+        out, _ = self.run_check(records=(), ad=False)
+        self.assertIn("is not signed", out)
+        self.assertNotIn("✘", out)
+
+    def test_ds_without_dnskey_is_broken(self):
+        self.assertIn("BROKEN: the parent has a DS", self.run_check(records=("DS",))[0])
+
+    def test_rrsig_comes_from_the_answer(self):
+        def query(name, ns, timeout, cd=False):
+            resp = dl.dns.message.make_response(dl.dns.message.make_query(name, "A"))
+            resp.answer.append(dl.dns.rrset.from_text(
+                name, 300, "IN", "RRSIG", "A 13 2 300 20300101000000 20200101000000 1 example.test. AAAA"))
+            return resp
+        with mock.patch.object(dl, "dnssec_query", side_effect=query):
+            out = io.StringIO()
+            with mock.patch.object(dl, "dnssec_resolver", return_value=mock.Mock(resolve=lambda n, t: [mock.Mock(key_tag=1, algorithm=13, digest_type=2, flags=257)])), \
+                 mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."), \
+                 contextlib.redirect_stdout(out):
+                dl.do_dnssec("example.test", mock.Mock(lifetime=1))
+        self.assertIn("RRSIG  covers A  alg=13  expires 2030-01-01", out.getvalue())
 
 
 class SslCheckTests(unittest.TestCase):
