@@ -963,3 +963,121 @@ class SslCheckTests(unittest.TestCase):
         out = self.run_check("example.test", verify_error=dl.socket.timeout())
         self.assertIn("Trust check failed", out)
         self.assertNotIn("is trusted", out)
+
+
+class AsciiDomainTests(unittest.TestCase):
+    def test_icelandic_name_becomes_punycode(self):
+        self.assertEqual(dl.to_ascii_domain("Ísland.is."), "xn--sland-ysa.is")
+
+    def test_plain_name_is_only_lowercased(self):
+        self.assertEqual(dl.to_ascii_domain(" Example.COM "), "example.com")
+
+    def test_header_shows_both_forms(self):
+        self.assertEqual(dl.display_name("xn--sland-ysa.is"), "ísland.is (xn--sland-ysa.is)")
+        self.assertEqual(dl.display_name("example.com"), "example.com")
+
+    def test_empty_label_is_rejected(self):
+        self.assertIsNone(dl.to_ascii_domain("a..b"))
+
+
+class QueryDomainTests(unittest.TestCase):
+    def test_types_run_in_parallel_and_keep_order(self):
+        import time
+
+        class Slow:
+            def resolve(self, name, rtype):
+                time.sleep(0.2)
+                raise dl.dns.exception.Timeout()
+
+        types = ["A", "AAAA", "MX", "NS", "TXT"]
+        start = time.monotonic()
+        res = dl.query_domain("example.test", types, Slow())
+        self.assertLess(time.monotonic() - start, 0.6)  # one wait, not five
+        self.assertEqual(list(res), types)
+        self.assertEqual(res["MX"]["msg"], "Query timed out")
+
+
+class SpfLookupErrorTests(unittest.TestCase):
+    def test_timeout_is_not_reported_as_missing_spf(self):
+        class R:
+            def resolve(self, name, rtype):
+                raise dl.dns.exception.Timeout()
+
+        out = io.StringIO()
+        with mock.patch.object(dl, "dmarc_lookup", return_value=([], "example.test")), \
+             mock.patch.object(dl, "check_dkim", return_value=([], [], [], [], None)), \
+             mock.patch.object(dl, "dkim_namespace_state", return_value="unknown"), \
+             contextlib.redirect_stdout(out):
+            dl.do_mail_audit("example.test", R())
+        self.assertIn("SPF lookup failed", out.getvalue())
+        self.assertNotIn("No SPF record", out.getvalue())
+
+
+class SummaryDmarcStateTests(unittest.TestCase):
+    def row(self, dmarc_result):
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=OSError), \
+             mock.patch.object(dl, "http_check_one", side_effect=OSError), \
+             mock.patch.object(dl, "dmarc_lookup", **dmarc_result), \
+             mock.patch.object(dl, "check_dkim", return_value=([], [], [], [], None)), \
+             mock.patch.object(dl, "dkim_namespace_state", return_value="unknown"):
+            return dl.collect_summary_row("mail.example.test", {}, None, 1)
+
+    def test_lookup_failure_is_err_not_missing(self):
+        row = self.row({"side_effect": dl.dns.exception.Timeout()})
+        self.assertEqual(row["dmarc"], "ERR")
+
+    def test_inherited_policy_is_starred(self):
+        row = self.row({"return_value": (["v=DMARC1; p=reject"], "example.test")})
+        self.assertEqual(row["dmarc"], "reject*")
+
+    def test_starred_none_is_still_red_and_explained(self):
+        out = io.StringIO()
+        with mock.patch.object(dl.C, "RED", "<R>"), contextlib.redirect_stdout(out):
+            dl.print_summary_table([{"domain": "a.test", "dmarc": "none*"}])
+        self.assertIn("<R>none*", out.getvalue())
+        self.assertIn("taken from the parent domain", out.getvalue())
+
+
+class BrokenConfigTests(unittest.TestCase):
+    def run_main(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+            f.write(text)
+        err = io.StringIO()
+        try:
+            with mock.patch.object(dl, "CONFIG_PATH", f.name), \
+                 mock.patch.object(dl.sys, "argv", ["dns_lookup.py", "--init-config"]), \
+                 contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaises(SystemExit) as ctx:
+                dl.main()
+        finally:
+            os.unlink(f.name)
+        return ctx.exception.code, err.getvalue()
+
+    def test_line_without_equals_does_not_crash(self):
+        code, err = self.run_main("[checks]\nalways_run whois\n")
+        self.assertEqual(code, 0)
+        self.assertIn("Config ignored", err)
+
+    def test_bad_boolean_does_not_crash(self):
+        code, err = self.run_main("[defaults]\nhide_empty = maybe\n")
+        self.assertEqual(code, 0)
+        self.assertIn("Config ignored", err)
+
+
+class SummaryMissingTypesTests(unittest.TestCase):
+    def test_a_record_is_looked_up_when_not_queried(self):
+        class R:
+            def resolve(self, name, rtype):
+                if rtype == "A" and name == "example.test":
+                    return mock.Mock(rrset=mock.Mock(ttl=60), __iter__=lambda self: iter(["192.0.2.7"]))
+                raise dl.dns.resolver.NoAnswer()
+
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=OSError), \
+             mock.patch.object(dl, "http_check_one", side_effect=OSError), \
+             mock.patch.object(dl, "dmarc_lookup", return_value=([], "example.test")), \
+             mock.patch.object(dl, "check_dkim", return_value=([], [], [], [], None)), \
+             mock.patch.object(dl, "dkim_namespace_state", return_value="unknown"), \
+             mock.patch.object(dl, "rbl_check_one", side_effect=lambda rev, rbl, r: (rbl, False, None)):
+            row = dl.collect_summary_row("example.test", {"MX": {"status": "noanswer"}}, R(), 1)
+        self.assertEqual(row["a"], "192.0.2.7")
+        self.assertEqual(row["rbl"], "clean")

@@ -249,10 +249,20 @@ def reverse_ip(ip):
 
 # ── Pretty printer ────────────────────────────────────────────────────────────
 
+def display_name(domain):
+    """xn--sland-ysa.is → "ísland.is (xn--sland-ysa.is)"; plain names unchanged."""
+    try:
+        native = domain.encode("ascii").decode("idna")
+    except UnicodeError:
+        return domain
+    return f"{native} ({domain})" if native != domain else domain
+
+
 def print_domain_header(domain, index=None, total=None):
-    label = f"  {domain}  "
+    name = display_name(domain)
+    label = f"  {name}  "
     if index is not None:
-        label = f"  [{index}/{total}] {domain}  "
+        label = f"  [{index}/{total}] {name}  "
     width = max(len(label) + 4, 60)
     bar = "─" * width
     print(f"\n{C.BOLD}{C.CYAN}┌{bar}┐{C.RESET}")
@@ -303,24 +313,24 @@ def print_findings(findings):
 # ── Core DNS lookup ───────────────────────────────────────────────────────────
 
 def query_domain(domain, types, resolver):
-    results = {}
-    for rtype in types:
+    def query_one(rtype):
         try:
-            records = lookup(domain, rtype, resolver)
-            results[rtype] = {"status": "ok", "records": records}
+            return {"status": "ok", "records": lookup(domain, rtype, resolver)}
         except dns.resolver.NXDOMAIN:
-            results[rtype] = {"status": "nxdomain"}
+            return {"status": "nxdomain"}
         except dns.resolver.NoAnswer:
-            results[rtype] = {"status": "noanswer"}
+            return {"status": "noanswer"}
         except dns.resolver.NoNameservers:
-            results[rtype] = {"status": "error", "msg": "No nameservers available"}
+            return {"status": "error", "msg": "No nameservers available"}
         except dns.exception.Timeout:
-            results[rtype] = {"status": "error", "msg": "Query timed out"}
-        except (KeyboardInterrupt, SystemExit):
-            raise
+            return {"status": "error", "msg": "Query timed out"}
         except Exception as e:
-            results[rtype] = {"status": "error", "msg": str(e)}
-    return results
+            return {"status": "error", "msg": str(e)}
+
+    # All types at once: a dead resolver then costs one timeout, not 15.
+    # map() keeps the results in the order the types were asked for.
+    with ThreadPoolExecutor(max_workers=max(1, len(types))) as ex:
+        return dict(zip(types, ex.map(query_one, types)))
 
 
 def display_results(domain, results, hide_empty=False):
@@ -420,7 +430,10 @@ def dmarc_lookup(domain, resolver):
     With no record of its own, receivers use the organisational domain's
     record (RFC 7489 §6.6.3), and then source is that domain.
     shortcut: the zone apex stands in for the organisational domain, which
-    really needs the Public Suffix List; they differ only for delegated subzones.
+    RFC 7489 takes from the Public Suffix List. They differ for delegated
+    subzones and for shared hosting suffixes: user.netlify.app falls back to
+    netlify.app here, while RFC 7489 receivers see no policy (DMARCbis's tree
+    walk does fall back). Output marks every inherited policy so it can be judged.
     Lookup errors other than "no such record" propagate.
     """
     def get(name):
@@ -768,17 +781,22 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
     # SPF
     print(f"\n  {C.BOLD}SPF{C.RESET}")
     spf_records = []
+    spf_error = None
     try:
         answers = resolver.resolve(domain, "TXT")
         for r in answers:
             txt = decode_txt(r)
             if txt.startswith("v=spf1"):
                 spf_records.append(txt)
-    except Exception:
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         pass
+    except Exception as e:
+        spf_error = e  # a timeout says nothing about whether SPF exists
 
     spf_findings = parse_spf(spf_records[0]) if len(spf_records) == 1 else []
-    if not spf_records:
+    if spf_error:
+        print(f"  {warn(f'SPF lookup failed: {spf_error}')}")
+    elif not spf_records:
         print(f"  {fail('No SPF record found')}")
     elif len(spf_records) > 1:
         print(f"  {fail(f'{len(spf_records)} SPF records found — must be exactly one')}")
@@ -800,6 +818,8 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
         inherited = source != domain
         if inherited:
             print(f"  {info(f'No record at _dmarc.{domain} — receivers apply the policy of {source}')}")
+            print(f"  {C.DIM}  Except where {source} is a shared hosting domain (netlify.app,"
+                  f" blogspot.com…): older receivers then see no policy at all{C.RESET}")
         if not dmarc_records:
             print(f"  {fail(f'No DMARC record at _dmarc.{domain}')}")
         elif len(dmarc_records) > 1:
@@ -1688,8 +1708,9 @@ def print_summary_table(summary_rows):
 
         http_color  = (C.RED    if http_st[0] in "45" or http_st in ("—","ERR")
                        else C.YELLOW if http_st.startswith("3") else C.GREEN)
-        dmarc_color = (C.RED    if dmarc in ("none","missing","invalid","found","—")
-                       else C.YELLOW if dmarc == "quarantine" else C.GREEN)
+        dmarc_base  = dmarc.rstrip("*")
+        dmarc_color = (C.RED    if dmarc_base in ("none","missing","invalid","found","—")
+                       else C.YELLOW if dmarc_base in ("quarantine", "ERR") else C.GREEN)
         dkim_color  = (C.YELLOW if dkim in ("?", "—", "unguessed")
                        else C.RED if dkim in ("revoked", "cname-err") else C.GREEN)
         rbl_color   = (C.GREEN if rbl == "clean"
@@ -1708,6 +1729,8 @@ def print_summary_table(summary_rows):
         print(line)
 
     print(f"  {C.DIM}{'─' * 112}{C.RESET}")
+    if any(r.get("dmarc", "").endswith("*") for r in summary_rows):
+        print(f"  {C.DIM}DMARC * = no record of its own; policy taken from the parent domain{C.RESET}")
     print(f"  {C.DIM}{len(summary_rows)} domain(s){C.RESET}\n")
 
 
@@ -1737,6 +1760,11 @@ def dkim_verdict(found, wildcard, ns_state):
 def collect_summary_row(domain, dns_results, resolver, timeout):
     """Collect summary data for a domain non-interactively."""
     row = {"domain": domain}
+
+    # The columns need A, NS and CNAME even when -r left them out.
+    missing = [t for t in ("A", "NS", "CNAME") if t not in dns_results]
+    if missing:
+        dns_results = {**dns_results, **query_domain(domain, missing, resolver)}
 
     # A record
     a_data = dns_results.get("A", {})
@@ -1769,9 +1797,10 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
             row["dmarc"] = "invalid"  # RFC 7489 §6.6.3: the set is ignored
         else:
             _, policy = dmarc_policy(records[0], inherited=source != domain)
-            row["dmarc"] = policy or "found"
+            # "*" marks a policy taken from the parent domain (see dmarc_lookup).
+            row["dmarc"] = (policy or "found") + ("*" if source != domain else "")
     except Exception:
-        row["dmarc"] = "missing"
+        row["dmarc"] = "ERR"  # lookup failed: unknown, not missing
 
     # DKIM — probe provider-derived and common selectors
     dkim_found, _, _, _, dkim_wild = check_dkim(domain, resolver, quick=True)
@@ -2504,6 +2533,17 @@ def parse_args():
     return p.parse_args()
 
 
+def to_ascii_domain(name):
+    """Lowercase, drop the trailing dot, and turn í/ð/þ names into punycode
+    (ísland.is → xn--sland-ysa.is), which HTTP, TLS and certificates expect.
+    Returns None for a name that cannot be encoded (empty label, too long).
+    """
+    try:
+        return name.strip().lower().rstrip(".").encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+
+
 def load_domains_from_file(path):
     try:
         with open(path) as f:
@@ -2539,8 +2579,13 @@ def main():
     args = parse_args()
 
     # Load and apply config file (CLI flags override)
-    cfg = load_config()
-    apply_config(args, cfg)
+    # Apply to a copy, so a bad value leaves none of the config half-applied.
+    try:
+        trial = argparse.Namespace(**vars(args))
+        apply_config(trial, load_config())
+        args = trial
+    except (configparser.Error, ValueError) as e:
+        print(f"Config ignored ({CONFIG_PATH}): {e}", file=sys.stderr)
     if args.timeout is None:
         args.timeout = 5.0
 
@@ -2560,6 +2605,11 @@ def main():
     domains = list(args.domains)
     if args.file:
         domains += load_domains_from_file(args.file)
+    bad = [d for d in domains if not to_ascii_domain(d)]
+    if bad:
+        print(f"{C.YELLOW}Warning: invalid domain names skipped: {', '.join(bad)}{C.RESET}")
+    # dict.fromkeys drops repeats (after lowercasing) and keeps the order.
+    domains = list(dict.fromkeys(a for a in map(to_ascii_domain, domains) if a))
 
     if not domains and not args.compare and not args.init_config and not args.mail_headers:
         print(f"{C.RED}Error: provide at least one domain or use -f <file>{C.RESET}")
@@ -2608,9 +2658,11 @@ def main():
 
     # ── Compare mode ──
     if run_compare:
-        do_compare(run_compare[0].lower().rstrip("."),
-                   run_compare[1].lower().rstrip("."),
-                   types, resolver)
+        pair = [to_ascii_domain(d) for d in run_compare]
+        if not all(pair):
+            print(f"{C.RED}Error: invalid domain name in --compare{C.RESET}")
+            sys.exit(1)
+        do_compare(pair[0], pair[1], types, resolver)
         if tee:
             sys.stdout = tee.terminal
             tee.close()
@@ -2620,7 +2672,6 @@ def main():
     total = len(domains)
 
     for i, domain in enumerate(domains, 1):
-        domain = domain.lower().rstrip(".")
 
         if not args.json:
             print_domain_header(domain, i, total)
