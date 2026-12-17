@@ -1728,7 +1728,7 @@ class ServiceProbeTests(unittest.TestCase):
 
     def test_silent_service_names_the_ports_tried(self):
         verdict, detail = self.verify("ftp.example.test", {})
-        self.assertEqual((verdict, detail), ("DEAD", "no answer on 80/443/21"))
+        self.assertEqual((verdict, detail), ("DEAD", "no answer on 80/443/21 at 8.8.4.4"))
 
 
 class AutodiscoverTests(unittest.TestCase):
@@ -1855,6 +1855,43 @@ class AutoconfigTests(unittest.TestCase):
         self.assertEqual(verdict, "UNVERIFIED")
         self.assertIn("mail autoconfig (imap.example.test", detail)
         self.assertIn("Thunderbird may send mail passwords here", detail)
+
+
+class FakeMX:
+    def __init__(self, exchange):
+        self.exchange = exchange
+
+
+class MailProviderNoteTests(unittest.TestCase):
+    def note(self, fqdn, cnames, mx):
+        r = FakeVerifyResolver({("reginn.test", "MX"): [FakeMX(m) for m in mx]})
+        return dl.mail_provider_note(fqdn, cnames, r)
+
+    def test_autoconfig_at_old_host_while_mail_is_at_microsoft(self):
+        note = self.note("autoconfig.reginn.test", ["autoconfig.1984.is"],
+                         ["reginn-test.mail.protection.outlook.com."])
+        self.assertIn("points to 1984.is, but mail (MX) is at outlook.com", note)
+
+    def test_same_provider_is_quiet(self):
+        self.assertEqual(self.note("autodiscover.reginn.test", ["autodiscover.outlook.com"],
+                                   ["reginn-test.mail.protection.outlook.com."]), "")
+
+    def test_other_names_and_null_mx_are_quiet(self):
+        self.assertEqual(self.note("www.reginn.test", ["autoconfig.1984.is"],
+                                   ["mx.outlook.com."]), "")
+        self.assertEqual(self.note("autoconfig.reginn.test", ["autoconfig.1984.is"], ["."]), "")
+
+    def test_silent_host_says_where_it_points(self):
+        fqdn = "autoconfig.reginn.test"
+        r = FakeVerifyResolver({(fqdn, "A"): ["185.112.145.56"],
+                                ("reginn.test", "MX"): [FakeMX("reginn-test.mail.protection.outlook.com.")]})
+        with mock.patch.object(dl, "http_check_one", return_value=(None, None, [], "timed out")), \
+             mock.patch.object(dl, "ptr_names", return_value=[]):
+            verdict, detail = dl.verify_host(fqdn, {"CNAME": ["autoconfig.1984.is"]},
+                                             VerifyHostTests.APEX, r)
+        self.assertEqual(verdict, "DEAD")
+        self.assertIn("at 185.112.145.56 via autoconfig.1984.is", detail)
+        self.assertIn("leftover from an old mail provider", detail)
 
 
 class VerifySubdomainsReportTests(unittest.TestCase):

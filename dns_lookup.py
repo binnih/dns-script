@@ -1628,8 +1628,36 @@ def apex_context(domain, resolver, timeout=8):
     return {"domain": domain, "ips": set(ips), "org": org}
 
 
+def site(host):
+    """The registered domain of host: mail.protection.outlook.com → outlook.com."""
+    # shortcut: last two labels, wrong for co.uk-style suffixes; use a public suffix list if those matter.
+    return ".".join(host.rstrip(".").lower().split(".")[-2:])
+
+
+def mail_provider_note(fqdn, cnames, resolver):
+    """Flag a mail-settings name that points to another provider than the domain's MX."""
+    first, mail_domain = fqdn.split(".", 1)
+    if first not in CREDENTIAL_CLIENTS or not cnames:
+        return ""
+    try:
+        mx = {site(str(r.exchange)) for r in resolver.resolve(mail_domain, "MX")}
+    except Exception:
+        return ""
+    mx.discard("")  # null MX ".": the domain takes no mail
+    target = site(cnames[0])
+    if not mx or target in mx:
+        return ""
+    return (f"; points to {target}, but mail (MX) is at {', '.join(sorted(mx))}: "
+            "leftover from an old mail provider?")
+
+
 def verify_host(fqdn, records, apex, resolver, timeout=8):
     """Return (verdict, detail) for one subdomain taken from the zone."""
+    verdict, detail = judge_host(fqdn, records, apex, resolver, timeout)
+    return verdict, detail + mail_provider_note(fqdn, records.get("CNAME", []), resolver)
+
+
+def judge_host(fqdn, records, apex, resolver, timeout=8):
     domain = apex["domain"]
     cnames = records.get("CNAME", [])
     ips, nxdomain = [], False
@@ -1657,7 +1685,7 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
             return "DEAD", f"CNAME → {cnames[0]} does not exist in this zone; remove or fix the record"
         return "DANGLING", f"CNAME → {cnames[0]} does not resolve (takeover risk)"
     if not ips:
-        return "DEAD", "no A/AAAA address"
+        return "DEAD", "no A/AAAA address" + (f" (CNAME → {cnames[0]})" if cnames else "")
     private = [ip for ip in ips if not ipaddress.ip_address(ip).is_global]
     if private:
         # Not probed directly: connecting would reach into the network this runs from.
@@ -1744,9 +1772,11 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         client = CREDENTIAL_CLIENTS.get(first)
         risk = f"; {client} may send mail passwords here" if client else ""
         return "UNVERIFIED", f"{status}; nothing ties it to {domain}{risk}"
+    # Say where it points: a name that resolves but stays silent is easy to misread as missing.
+    where = f" at {ips[0]}" + (f" via {cnames[0]}" if cnames else "")
     if ports:
-        return "DEAD", f"no answer on 80/443/{'/'.join(map(str, ports))}"
-    return "DEAD", "no answer on 80/443 (may be a non-web service)"
+        return "DEAD", f"no answer on 80/443/{'/'.join(map(str, ports))}{where}"
+    return "DEAD", f"no answer on 80/443{where} (may be a non-web service)"
 
 
 def do_verify_subdomains(domain, zone, resolver, timeout=8):
