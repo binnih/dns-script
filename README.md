@@ -157,6 +157,8 @@ Needs a working zone transfer, so run it from a host your nameservers allow AXFR
 
 Names that say what they run get their own protocol checked too, not only the web: `ftp` → 21, `ssh`/`sftp`/`git` → 22, `mail`/`email` → 25/587/465/993, `smtp` → 25/587/465, `mx` → 25, `imap` → 143/993, `pop`/`pop3` → 110/995, `ns`/`dns` → 53, `ldap` → 389/636, `rdp`/`remote` → 3389, `vpn` → 1194/1723, `db`/`mysql`/`postgres`/`sql` → their database port. A digit or dash suffix is ignored (`mail2`, `smtp-out`). An open port makes the name answer; a greeting banner that names the domain counts as `LIKELY`, and a trusted certificate on a TLS port (465/636/993/995) counts as `OWNED`.
 
+`autodiscover` is where Outlook looks up mail settings, and Outlook may send mail passwords to it. When it is a CNAME to Microsoft 365 (`autodiscover.outlook.com`), the script asks Microsoft (`login.microsoftonline.com/getuserrealm.srf`) whether the domain is verified in a Microsoft 365 tenant: yes is `OWNED`, no is `UNVERIFIED` (a stale record left after leaving Microsoft 365). This sends the domain name to Microsoft. Any other `autodiscover` that ends `UNVERIFIED` carries a password warning.
+
 A trusted certificate proves that whoever controls the name *today* got one issued. After a completed takeover that is the attacker, so read `OWNED` as "no problem found", not as proof. Like the other checks, it is skipped with `--json`.
 
 ### HTTP / HTTPS (`--http`)

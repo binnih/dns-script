@@ -1725,6 +1725,41 @@ class ServiceProbeTests(unittest.TestCase):
         self.assertEqual((verdict, detail), ("DEAD", "no answer on 80/443/21"))
 
 
+class AutodiscoverTests(unittest.TestCase):
+    APEX = VerifyHostTests.APEX
+    FQDN = "autodiscover.example.test"
+
+    def verify(self, realm, cnames=("autodiscover.outlook.com",)):
+        r = FakeVerifyResolver({(self.FQDN, "A"): ["52.97.1.1"]})
+        with mock.patch.object(dl, "m365_realm", return_value=realm) as self.realm, \
+             mock.patch.object(dl, "http_check_one",
+                               return_value=("https://" + self.FQDN, 200,
+                                             [("https://" + self.FQDN, 200)], None)), \
+             mock.patch.object(dl, "ssl_get_cert", side_effect=OSError("no")), \
+             mock.patch.object(dl, "ptr_names", return_value=[]):
+            return dl.verify_host(self.FQDN, {"CNAME": list(cnames)}, self.APEX, r)
+
+    def test_domain_in_a_tenant_is_owned(self):
+        self.assertEqual(self.verify("Managed")[0], "OWNED")
+        self.assertEqual(self.verify("Federated")[0], "OWNED")
+
+    def test_domain_in_no_tenant_is_a_stale_record(self):
+        verdict, detail = self.verify("Unknown")
+        self.assertEqual(verdict, "UNVERIFIED")
+        self.assertIn("stale record", detail)
+
+    def test_microsoft_unreachable_falls_back_and_warns_about_passwords(self):
+        verdict, detail = self.verify(None)
+        self.assertEqual(verdict, "UNVERIFIED")
+        self.assertIn("Outlook may send mail passwords here", detail)
+
+    def test_realm_is_only_asked_for_an_outlook_cname(self):
+        self.verify(None, cnames=("mail.hoster.test",))
+        self.realm.assert_not_called()
+        self.verify(None)
+        self.realm.assert_called_once()
+
+
 class VerifySubdomainsReportTests(unittest.TestCase):
     def test_no_zone_says_axfr_is_needed(self):
         out = io.StringIO()

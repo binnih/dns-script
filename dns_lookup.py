@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 from functools import lru_cache
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, quote
 import os
 import configparser
 
@@ -1572,6 +1572,23 @@ def names_domain(text, domain):
     return bool(re.search(rf"(?<![\w-]){re.escape(domain)}(?![\w-]|\.\w)", text, re.I))
 
 
+@lru_cache(maxsize=None)
+def m365_realm(domain, timeout=8):
+    """Ask Microsoft whether domain is verified in a Microsoft 365 tenant.
+
+    Returns "Managed" or "Federated" (it is: the owner proved it with a DNS
+    record), "Unknown" (it is not), or None if Microsoft could not be asked.
+    """
+    url = ("https://login.microsoftonline.com/getuserrealm.srf"
+           f"?login=user@{quote(domain)}&json=1")
+    req = urllib.request.Request(url, headers={"User-Agent": "dns-lookup-tool/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r).get("NameSpaceType")
+    except Exception:
+        return None
+
+
 def apex_context(domain, resolver, timeout=8):
     """What the subdomains are compared against: the apex's IPs and cert org."""
     ips = resolve_ips(domain, resolver) + resolve_ips(domain, resolver, "AAAA")
@@ -1604,6 +1621,18 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
     if private:
         # Not probed directly: connecting would reach into the network this runs from.
         return "INTERNAL", f"private address {private[0]} in public DNS"
+
+    # Outlook finds a mailbox's settings at autodiscover.<domain>; for
+    # Microsoft 365 that is a CNAME to autodiscover.outlook.com.
+    autodiscover = fqdn.split(".")[0] == "autodiscover"
+    if autodiscover and any(re.search(r"(^|\.)outlook\.com$", c) for c in cnames):
+        realm = m365_realm(domain, timeout)
+        if realm in ("Managed", "Federated"):
+            return "OWNED", f"Microsoft 365 autodiscover; {domain} is verified in a Microsoft 365 tenant"
+        if realm == "Unknown":
+            return "UNVERIFIED", (f"points to Microsoft 365, but {domain} is in no "
+                                  "Microsoft 365 tenant (stale record?)")
+        # None: Microsoft could not be asked, so judge it like any other name.
 
     final, code, chain, _ = http_check_one(f"https://{fqdn}", timeout)
     https_code = code
@@ -1668,7 +1697,8 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
         return "LIKELY", f"{status}; " + ", ".join(likely)
 
     if code is not None or services:
-        return "UNVERIFIED", f"{status}; nothing ties it to {domain}"
+        risk = "; Outlook may send mail passwords here" if autodiscover else ""
+        return "UNVERIFIED", f"{status}; nothing ties it to {domain}{risk}"
     if ports:
         return "DEAD", f"no answer on 80/443/{'/'.join(map(str, ports))}"
     return "DEAD", "no answer on 80/443 (may be a non-web service)"
