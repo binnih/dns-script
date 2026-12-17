@@ -12,6 +12,8 @@ Run with:  python3 -m unittest discover  (or: python3 test_dns_lookup.py)
 
 import argparse
 import configparser
+import json
+from urllib.parse import urlparse
 import os
 import tempfile
 import contextlib
@@ -1814,9 +1816,45 @@ class MicrosoftNamesTests(unittest.TestCase):
         self.assertIn("21Vianet", detail)
         self.realm.assert_not_called()
 
+    def test_us_government_autodiscover_is_checked_with_microsoft(self):
+        verdict, _ = self.run_name("autodiscover", "autodiscover-s.office365.us", "Managed")
+        self.assertEqual(verdict, "OWNED")
+
+    def test_china_autodiscover_is_likely_without_asking_microsoft(self):
+        verdict, detail = self.run_name("autodiscover", "autodiscover.partner.outlook.cn", "Unknown")
+        self.assertEqual(verdict, "LIKELY")
+        self.assertIn("21Vianet", detail)
+        self.realm.assert_not_called()
+
     def test_name_pointing_elsewhere_does_not_ask_microsoft(self):
         self.run_name("enterpriseenrollment", "mdm.other-vendor.test", "Managed")
         self.realm.assert_not_called()
+
+
+class M365RealmTests(unittest.TestCase):
+    def realm(self, answers):
+        """answers: {host: NameSpaceType or an exception}, one entry per cloud."""
+        def fake_urlopen(req, timeout):
+            v = answers[urlparse(req.full_url).hostname]
+            if isinstance(v, Exception):
+                raise v
+            return io.BytesIO(json.dumps({"NameSpaceType": v}).encode())
+        dl.m365_realm.cache_clear()
+        self.addCleanup(dl.m365_realm.cache_clear)
+        with mock.patch.object(dl.urllib.request, "urlopen", side_effect=fake_urlopen):
+            return dl.m365_realm("example.test")
+
+    def test_government_tenant_unknown_to_the_global_cloud_is_found(self):
+        self.assertEqual(self.realm({"login.microsoftonline.com": "Unknown",
+                                     "login.microsoftonline.us": "Managed"}), "Managed")
+
+    def test_unknown_everywhere_is_unknown(self):
+        self.assertEqual(self.realm({"login.microsoftonline.com": "Unknown",
+                                     "login.microsoftonline.us": "Unknown"}), "Unknown")
+
+    def test_one_cloud_unreachable_is_not_called_unknown(self):
+        self.assertIsNone(self.realm({"login.microsoftonline.com": "Unknown",
+                                      "login.microsoftonline.us": OSError("down")}))
 
 
 class AutoconfigTests(unittest.TestCase):
@@ -1890,6 +1928,10 @@ class MailProviderNoteTests(unittest.TestCase):
                                              VerifyHostTests.APEX, r)
         self.assertEqual(verdict, "OWNED")
         self.assertNotIn("leftover", detail)
+
+    def test_mail_filter_mx_hides_the_provider_so_no_note(self):
+        self.assertEqual(self.note("autoconfig.reginn.test", ["autoconfig.hoster.test"],
+                                   ["eu-smtp-inbound-1.mimecast.com."]), "")
 
     def test_silent_host_says_where_it_points(self):
         fqdn = "autoconfig.reginn.test"

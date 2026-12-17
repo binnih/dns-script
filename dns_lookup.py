@@ -1484,14 +1484,29 @@ TLS_SERVICE_PORTS = {465, 636, 993, 995}
 # Names Microsoft 365 has customers CNAME to its services: name → (target
 # pattern, what it is). Proof of ownership is the domain being verified in a
 # Microsoft 365 tenant, since the target's certificate is Microsoft's.
+# Each pattern covers the global cloud, the US government cloud (GCC High,
+# DoD: .us) and Microsoft 365 China (21Vianet: .cn).
 M365_NAMES = {
-    "autodiscover":           (r"(^|\.)outlook\.com$", "Microsoft 365 autodiscover"),
-    "enterpriseenrollment":   (r"(^|\.)manage(-beta)?\.microsoft\.com$", "Intune enrollment"),
-    "enterpriseregistration": (r"(^|\.)enterpriseregistration\.windows\.net$", "Entra device registration"),
+    "autodiscover":           (r"(^|\.)(outlook\.com|office365\.us|partner\.outlook\.cn)$",
+                               "Microsoft 365 autodiscover"),
+    "enterpriseenrollment":   (r"(^|\.)(manage(-beta)?\.microsoft\.com|manage\.microsoft\.us|"
+                               r"manage\.microsoftonline\.cn)$", "Intune enrollment"),
+    "enterpriseregistration": (r"(^|\.)enterpriseregistration\.(windows\.net|microsoftonline\.us|"
+                               r"partner\.microsoftonline\.cn)$", "Entra device registration"),
     "msoid":                  (r"(^|\.)(microsoftonline-p\.net|partner\.microsoftonline\.cn)$",
                                "Microsoft 365 sign-in (msoid)"),
-    "lyncdiscover":           (r"(^|\.)online\.lync\.com$", "Skype/Teams discovery"),
-    "sip":                    (r"(^|\.)online\.lync\.com$", "Skype/Teams SIP"),
+    "lyncdiscover":           (r"(^|\.)(online\.lync\.com|skypeforbusiness\.us)$", "Skype/Teams discovery"),
+    "sip":                    (r"(^|\.)(online\.lync\.com|skypeforbusiness\.us)$", "Skype/Teams SIP"),
+}
+# Global first, then the US government cloud, whose tenants the global
+# lookup calls Unknown (checked with army.mil).
+REALM_HOSTS = ("login.microsoftonline.com", "login.microsoftonline.us")
+
+# Mail filtering services: an MX here hides where the mail is really read.
+MAIL_FILTERS = {
+    "mimecast.com", "pphosted.com", "barracudanetworks.com", "antispameurope.com",
+    "sophos.com", "trendmicro.com", "trendmicro.eu", "mailcontrol.com",
+    "messagelabs.com", "iphmx.com",
 }
 # Names mail clients look up settings at, and then send passwords to.
 CREDENTIAL_CLIENTS = {"autodiscover": "Outlook", "autoconfig": "Thunderbird"}
@@ -1592,16 +1607,22 @@ def m365_realm(domain, timeout=8):
     """Ask Microsoft whether domain is verified in a Microsoft 365 tenant.
 
     Returns "Managed" or "Federated" (it is: the owner proved it with a DNS
-    record), "Unknown" (it is not), or None if Microsoft could not be asked.
+    record), "Unknown" (no cloud knows it), or None if a cloud could not be asked.
     """
-    url = ("https://login.microsoftonline.com/getuserrealm.srf"
-           f"?login=user@{quote(domain)}&json=1")
-    req = urllib.request.Request(url, headers={"User-Agent": "dns-lookup-tool/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.load(r).get("NameSpaceType")
-    except Exception:
-        return None
+    answers = []
+    for host in REALM_HOSTS:
+        url = f"https://{host}/getuserrealm.srf?login=user@{quote(domain)}&json=1"
+        req = urllib.request.Request(url, headers={"User-Agent": "dns-lookup-tool/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                answer = json.load(r).get("NameSpaceType")
+        except Exception:
+            answer = None
+        if answer in ("Managed", "Federated"):
+            return answer
+        answers.append(answer)
+    # Unknown only when every cloud answered so: an unreachable one might know it.
+    return "Unknown" if all(a == "Unknown" for a in answers) else None
 
 
 def autoconfig_summary(fqdn, mail_domain, timeout=8):
@@ -1645,7 +1666,7 @@ def mail_provider_note(fqdn, cnames, resolver):
         return ""
     mx.discard("")  # null MX ".": the domain takes no mail
     target = site(cnames[0])
-    if not mx or target in mx:
+    if not mx or target in mx or mx & MAIL_FILTERS:
         return ""
     return (f"; points to {target}, but mail (MX) is at {', '.join(sorted(mx))}: "
             "leftover from an old mail provider?")
@@ -1695,7 +1716,7 @@ def judge_host(fqdn, records, apex, resolver, timeout=8):
         # Not probed directly: connecting would reach into the network this runs from.
         return "INTERNAL", f"private address {private[0]} in public DNS"
 
-    if m365 and any(c.endswith(".microsoftonline.cn") for c in cnames):
+    if m365 and any(c.endswith(".cn") for c in cnames):
         # Microsoft's global lookup does not know China tenants, so it cannot vouch.
         return "LIKELY", f"{m365[1]} for Microsoft 365 China (21Vianet); not checked with Microsoft"
     if m365:

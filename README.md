@@ -161,17 +161,17 @@ Microsoft 365 has customers point these names at its services:
 
 | Name | Points to | Used for |
 |---|---|---|
-| `autodiscover` | `autodiscover.outlook.com` | Outlook mail settings |
+| `autodiscover` | `autodiscover.outlook.com` (US government: `autodiscover-s.office365.us`, China: `autodiscover.partner.outlook.cn`) | Outlook mail settings |
 | `enterpriseenrollment` | `enterpriseenrollment-s.manage.microsoft.com` | Intune device enrollment |
 | `enterpriseregistration` | `enterpriseregistration.windows.net` | Entra device registration |
 | `msoid` | `clientconfig.microsoftonline-p.net` (China: `clientconfig.partner.microsoftonline.cn`) | Sign-in routing |
 | `lyncdiscover`, `sip` | `*.online.lync.com` | Skype for Business / Teams |
 
-When one of them is a CNAME to Microsoft, the script asks Microsoft (`login.microsoftonline.com/getuserrealm.srf`) whether the domain it serves (`eu.example.com` for `autodiscover.eu.example.com`) is verified in a Microsoft 365 tenant: yes is `OWNED`, no is `UNVERIFIED` (a stale record left after leaving Microsoft 365). This sends the domain name to Microsoft. A target Microsoft no longer serves (the `online.lync.com` names, since Skype for Business Online was retired) is `DEAD` with a note to remove the record, not `DANGLING`: it sits in Microsoft's own zone, so nobody else can claim it. A China (21Vianet) `msoid` is `LIKELY`: Microsoft's global lookup does not know those tenants.
+When one of them is a CNAME to Microsoft, the script asks Microsoft (`login.microsoftonline.com/getuserrealm.srf`) whether the domain it serves (`eu.example.com` for `autodiscover.eu.example.com`) is verified in a Microsoft 365 tenant: yes is `OWNED`, no is `UNVERIFIED` (a stale record left after leaving Microsoft 365). This sends the domain name to Microsoft. A target Microsoft no longer serves (the `online.lync.com` names, since Skype for Business Online was retired) is `DEAD` with a note to remove the record, not `DANGLING`: it sits in Microsoft's own zone, so nobody else can claim it. The US government clouds (GCC High, DoD: `.us` targets) are checked too: their tenants are unknown to the global lookup, so the script also asks `login.microsoftonline.us` before calling a record stale. A Microsoft 365 China (21Vianet: `.cn` targets) name is `LIKELY` without asking Microsoft, whose lookups do not cover those tenants.
 
 `autoconfig` is where Thunderbird and other mail clients look up mail settings (`/mail/config-v1.1.xml`). When it serves one, the report lists the mail servers it names, and says so when the file does not list the domain.
 
-Mail clients may send passwords to `autodiscover` and `autoconfig`, so either one that ends `UNVERIFIED` carries a password warning. When either is a CNAME to a different provider than the domain's MX (say `autoconfig.1984.is` while mail is at `outlook.com`), the report flags it as a likely leftover from an old mail provider. A `DEAD` name shows the address and CNAME it points to, so a silent host is not mistaken for a missing one.
+Mail clients may send passwords to `autodiscover` and `autoconfig`, so either one that ends `UNVERIFIED` carries a password warning. When either is a CNAME to a different provider than the domain's MX (say `autoconfig.1984.is` while mail is at `outlook.com`), the report flags it as a likely leftover from an old mail provider. It stays quiet when the MX is a mail filter (Mimecast, Proofpoint, Barracuda, Hornetsecurity, Sophos, Trend Micro, Forcepoint, Symantec, Cisco), since the filter hides where mail is really read. A `DEAD` name shows the address and CNAME it points to, so a silent host is not mistaken for a missing one.
 
 A trusted certificate proves that whoever controls the name *today* got one issued. After a completed takeover that is the attacker, so read `OWNED` as "no problem found", not as proof. Like the other checks, it is skipped with `--json`.
 
