@@ -2745,6 +2745,17 @@ class ThirdAuditTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Íslenska \ufffd", done.stdout.decode())
 
+    def test_utf16_mail_headers_are_refused(self):
+        import subprocess
+        import sys
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be"):
+            done = subprocess.run([sys.executable, "dns_lookup.py", "--mail-headers"],
+                                  input="Authentication-Results: mx.test; spf=fail\n".encode(encoding),
+                                  capture_output=True, cwd=os.path.dirname(os.path.abspath(__file__)), timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("save them as UTF-8", done.stdout.decode(), encoding)
+            self.assertNotIn("No Authentication-Results", done.stdout.decode(), encoding)
+
     def test_a_byte_order_mark_does_not_spoil_the_first_line(self):
         import subprocess
         import sys

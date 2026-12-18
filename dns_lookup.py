@@ -2316,6 +2316,10 @@ def do_mail_headers(raw_headers=None, resolver=None):
     if not raw_headers.strip():
         print(f"  {fail('No headers provided')}")
         return
+    # UTF-16 (PowerShell's ">" writes it) puts a NUL beside every plain letter.
+    if "\0" in raw_headers[:10]:
+        print(f"  {fail('Headers are not UTF-8 text — save them as UTF-8')}")
+        return
 
     lines = [printable(l) for l in unfold_headers(raw_headers)]
 

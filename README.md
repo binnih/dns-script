@@ -354,6 +354,6 @@ every push to `main`, apart from the tests, since an outage elsewhere can fail i
 - URLs, email addresses, names with a port and names with `ß` are skipped with a warning: give `example.com`, and the `xn--` form for `ß`. The `-f` file must be UTF-8.
 - Warnings about skipped names and types go to stderr, so `--json` output stays valid JSON.
 - Control characters in records, certificates, WHOIS and mail headers are shown as `�`, so they cannot alter the terminal.
-- `--mail-headers` reads from stdin — pipe a file or paste interactively.
+- `--mail-headers` reads from stdin — pipe a UTF-8 file or paste interactively.
 - `--cert-chain` uses the `openssl` CLI if installed, otherwise falls back to the Python `ssl` module.
 - `--compare` and `--mail-headers` do not require a domain argument.

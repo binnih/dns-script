@@ -47,13 +47,16 @@ CHECKS = [
 
 
 def run(args, stdin):
-    """(exit code, everything printed) of one run of the tool."""
+    """(exit code, everything printed) of one run of the tool.
+
+    The time limit, twice for every check, must fit in live.yml's timeout-minutes.
+    """
     try:
         done = subprocess.run([sys.executable, os.path.join(HERE, "dns_lookup.py"), *args],
                               input=(stdin or "").encode(), stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, timeout=180)
-    except subprocess.TimeoutExpired:
-        return None, "no answer in 180 seconds"
+                              stderr=subprocess.STDOUT, timeout=20)
+    except subprocess.TimeoutExpired as e:
+        return None, f"no answer in {e.timeout} seconds"
     return done.returncode, done.stdout.decode("utf-8", errors="replace")
 
 
