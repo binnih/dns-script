@@ -316,13 +316,27 @@ class UnfoldHeadersTests(unittest.TestCase):
         # One blank line ends the headers: an indented body is not part of B.
         self.assertEqual(dl.unfold_headers("A: 1\nB: 2\n\n  body\n"), ["A: 1", "B: 2", " body"])
 
-    def test_only_a_terminal_gets_the_long_line_hint(self):
-        for tty in (True, False):
-            stdin, out = io.StringIO(""), io.StringIO()
-            stdin.isatty = lambda: tty
-            with mock.patch("sys.stdin", stdin), mock.patch("sys.stdout", out):
-                dl.do_mail_headers()
-            self.assertEqual("a line is too long" in out.getvalue(), tty)
+    def typed(self, platform, text="", tty=True):
+        stdin, out = io.StringIO(text), io.StringIO()
+        stdin.isatty = lambda: tty
+        with mock.patch("sys.stdin", stdin), mock.patch("sys.stdout", out), mock.patch("sys.platform", platform):
+            dl.do_mail_headers()
+        return out.getvalue()
+
+    def test_the_prompt_fits_the_system(self):
+        for platform, key, hint in (("darwin", "press Ctrl+D:", True), ("linux", "press Ctrl+D:", False),
+                                    ("win32", "press Ctrl+Z and Enter:", False)):
+            out = self.typed(platform)
+            self.assertIn(key, out)
+            self.assertEqual("a line is too long" in out, hint, platform)
+        self.assertNotIn("a line is too long", self.typed("darwin", tty=False))
+
+    def test_a_line_linux_cut_off_is_reported(self):
+        for length, platform, tty, cut in ((4095, "linux", True, True), (4094, "linux", True, False),
+                                           (9000, "linux", False, False), (9000, "win32", True, False)):
+            out = self.typed(platform, "X: " + "x" * (length - 3) + "\nSubject: hi\n", tty)
+            self.assertEqual("cut off a very long line" in out, cut, (length, platform, tty))
+            self.assertIn("Subject", out)
 
     def test_bracketed_ip_on_a_folded_line_becomes_findable(self):
         raw = ("Received: from mail.test (mail.test.\n"

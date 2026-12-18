@@ -2309,15 +2309,21 @@ def do_mail_headers(raw_headers=None, resolver=None):
     """Parse raw email headers from stdin or a file and analyse the auth results."""
     print_section_header("EMAIL HEADER ANALYSIS", C.MAGENTA)
 
+    cut = False
     if raw_headers is None:
-        print(f"  {C.DIM}Paste raw email headers below, then press Ctrl+D (or Ctrl+Z on Windows):{C.RESET}")
-        if sys.stdin.isatty():  # macOS takes no typed line of 1,024 characters or more
+        end_key = "Ctrl+Z and Enter" if sys.platform == "win32" else "Ctrl+D"
+        print(f"  {C.DIM}Paste raw email headers below, then press {end_key}:{C.RESET}")
+        pasted = sys.stdin.isatty()
+        if pasted and sys.platform == "darwin":  # takes no typed line of 1,024 characters or more
             print(f"  {C.DIM}If Ctrl+D does nothing, a line is too long: press Ctrl+C and pipe the headers in.{C.RESET}")
         try:
             raw_headers = sys.stdin.read()
         except KeyboardInterrupt:
             print(f"  {warn('Cancelled')}")
             return
+        # Linux drops what a typed line holds past 4,095 bytes, and says nothing.
+        cut = pasted and sys.platform == "linux" and any(
+            len(l.encode()) >= 4095 for l in raw_headers.splitlines())
 
     if not raw_headers.strip():
         print(f"  {fail('No headers provided')}")
@@ -2326,6 +2332,8 @@ def do_mail_headers(raw_headers=None, resolver=None):
     if "\0" in raw_headers[:10]:
         print(f"  {fail('Headers are not UTF-8 text — save them as UTF-8')}")
         return
+    if cut:
+        print(f"  {warn('The terminal cut off a very long line, so results may be missing — pipe the headers in')}")
 
     lines = [printable(l) for l in unfold_headers(raw_headers)]
 
