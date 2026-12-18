@@ -238,9 +238,16 @@ class RblCheckTests(unittest.TestCase):
                 self.assertIsNotNone(err)
 
     def test_nxdomain_means_not_listed(self):
-        _, listed, err = self.check(exc=dl.dns.resolver.NXDOMAIN())
+        working = FakeHostResolver({"2.0.0.127.zen.example": ["127.0.0.2"]})
+        _, listed, err = dl.rbl_check_one("4.3.2.1", "zen.example", working)
         self.assertIs(listed, False)
         self.assertIsNone(err)
+
+    def test_a_list_that_denies_its_own_test_entry_is_not_clean(self):
+        # Spamhaus answers 8.8.8.8 with NXDOMAIN for everything, 127.0.0.2 included.
+        _, listed, err = self.check(exc=dl.dns.resolver.NXDOMAIN())
+        self.assertIsNone(listed)
+        self.assertIn("does not answer this resolver", err)
 
     def test_timeout_is_an_error_not_a_clean_result(self):
         _, listed, err = self.check(exc=dl.dns.exception.Timeout())
@@ -808,6 +815,11 @@ class RedirectTests(unittest.TestCase):
 
     def test_absolute_path_location(self):
         self.assertEqual(self.follow("/x"), "https://a.test/x")
+
+    def test_raw_letters_and_spaces_are_encoded(self):
+        # http.client hands over the raw UTF-8 bytes of í as two latin-1 characters.
+        self.assertEqual(self.follow("/fors\u00c3\u00ad\u00f0a b?q=%20"),
+                         "https://a.test/fors%C3%AD%F0a%20b?q=%20")
 
 
 class FakeHostResolver:
@@ -1380,7 +1392,7 @@ class MxNoRecordsTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             dl.do_mx_ports("example.test", R())
-        self.assertIn("receives no mail", out.getvalue())
+        self.assertIn("mail goes to the address", out.getvalue())
         self.assertNotIn("Could not get MX", out.getvalue())
 
 
@@ -1661,6 +1673,12 @@ class FakeVerifyResolver:
 class VerifyHostTests(unittest.TestCase):
     APEX = {"domain": "example.test", "ips": {"93.184.216.1"}, "org": "Example Ltd"}
 
+    def setUp(self):
+        # No real connections: every web port is closed unless a test says otherwise.
+        p = mock.patch.object(dl, "scan_port", side_effect=lambda ip, port, *a: (port, False))
+        self.scan = p.start()
+        self.addCleanup(p.stop)
+
     def verify(self, records, resolver, http=(None, None, [], "refused"),
                cert=None, body=""):
         def fake_cert(host, timeout, verify=True, port=443):
@@ -1761,8 +1779,17 @@ class VerifyHostTests(unittest.TestCase):
         self.assertEqual(self.verify({"A": ["8.8.4.4"]}, r)[0], "DEAD")
 
 
+    def test_open_port_without_a_web_answer_is_not_dead(self):
+        self.scan.side_effect = lambda ip, port, *a: (port, port == 443)
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        verdict, detail = self.verify({"A": ["8.8.4.4"]}, r)
+        self.assertEqual(verdict, "UNVERIFIED")
+        self.assertIn("no web response; HTTPS 443 open", detail)
+
+
 class ServiceProbeTests(unittest.TestCase):
     APEX = VerifyHostTests.APEX
+    setUp = VerifyHostTests.setUp
 
     def test_name_prefix_picks_the_ports(self):
         self.assertEqual(dl.service_ports("mail2.example.test"), [25, 587, 465, 993])
@@ -2042,7 +2069,8 @@ class MailProviderNoteTests(unittest.TestCase):
         fqdn = "autoconfig.reginn.test"
         r = FakeVerifyResolver({(fqdn, "A"): ["185.112.145.56"],
                                 ("reginn.test", "MX"): [FakeMX("reginn-test.mail.protection.outlook.com.")]})
-        with mock.patch.object(dl, "http_check_one", return_value=(None, None, [], "timed out")), \
+        with mock.patch.object(dl, "scan_port", return_value=(0, False)), \
+             mock.patch.object(dl, "http_check_one", return_value=(None, None, [], "timed out")), \
              mock.patch.object(dl, "ptr_names", return_value=[]):
             verdict, detail = dl.verify_host(fqdn, {"CNAME": ["autoconfig.1984.is"]},
                                              VerifyHostTests.APEX, r)
@@ -2461,6 +2489,197 @@ class AliasTests(unittest.TestCase):
             dl.do_dnssec("www.example.test", mock.Mock(lifetime=1, nameservers=["10.0.0.1"]))
         self.assertIn("alias for cdn.host.test", out.getvalue())
         self.assertNotIn("may not validate", out.getvalue())
+
+
+class ThirdAuditTests(unittest.TestCase):
+    """Cases where a check gave a confident answer that was wrong."""
+
+    def shown(self, fn, *args, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fn(*args, **kw)
+        return out.getvalue()
+
+    class Dangling:
+        """www.example.test is an alias for a name that is gone."""
+        def resolve(self, name, rtype):
+            q = dl.dns.message.make_query(name, rtype)
+            resp = dl.dns.message.make_response(q)
+            resp.answer.append(dl.dns.rrset.from_text(name + ".", 300, "IN", "CNAME", "gone.host.test."))
+            if rtype == "CNAME":
+                return dl.dns.resolver.Answer(q.question[0].name, 5, 1, resp)
+            raise dl.dns.resolver.NXDOMAIN(qnames=[q.question[0].name],
+                                           responses={q.question[0].name: resp})
+
+    def test_dangling_alias_is_not_a_missing_domain(self):
+        for types in (["A", "CNAME"], ["A"]):
+            with self.subTest(types):
+                res = dl.query_domain("www.example.test", types, self.Dangling())
+                out = self.shown(dl.display_results, "www.example.test", res)
+                self.assertIn("alias (CNAME) to gone.host.test, which does not resolve", out)
+                self.assertNotIn("domain does not exist", out)
+        res = dl.query_domain("www.example.test", ["A", "CNAME"], self.Dangling())
+        self.assertIn("Canonical name alias", self.shown(dl.display_results, "www.example.test", res))
+
+    def test_missing_domain_still_says_so(self):
+        res = dl.query_domain("gone.test", ["A", "MX"], FakeHostResolver({}))
+        self.assertEqual(self.shown(dl.display_results, "gone.test", res).count("domain does not exist"), 1)
+
+    def test_dnssec_names_the_dangling_alias(self):
+        def query(name, ns, timeout, cd=False):
+            resp = dl.dns.message.make_response(dl.dns.message.make_query(name, "A"))
+            resp.set_rcode(dl.dns.rcode.NXDOMAIN)
+            resp.answer.append(dl.dns.rrset.from_text(name + ".", 300, "IN", "CNAME", "gone.host.test."))
+            return resp
+        with mock.patch.object(dl, "dnssec_query", side_effect=query):
+            out = self.shown(dl.do_dnssec, "www.example.test", mock.Mock(lifetime=1, nameservers=["10.0.0.1"]))
+        self.assertIn("alias (CNAME) to gone.host.test", out)
+        self.assertNotIn("does not exist", out)
+
+    def test_compare_does_not_call_two_failures_identical(self):
+        def query(domain, types, resolver):
+            return {"A": {"status": "error", "msg": "Query timed out"},
+                    "MX": {"status": "ok", "records": [(1, "mx.test.", {})]}}
+        with mock.patch.object(dl, "query_domain", side_effect=query):
+            out = self.shown(dl.do_compare, "a.test", "b.test", ["A", "MX"], None)
+        self.assertIn("Could not compare, lookup failed: A", out)
+        self.assertIn("1 type(s) identical", out)
+        self.assertNotIn("Differences", out)
+
+    def test_axfr_tries_ipv6_addresses(self):
+        class R:
+            def resolve(self, name, rtype):
+                if rtype == "NS":
+                    return FakeAnswer([mock.Mock(target="ns1.example.test.")])
+                return {"A": ["192.0.2.1"], "AAAA": ["2001:db8::1"]}[rtype]
+
+        def xfr(ip, *a, **kw):
+            if ":" in ip:
+                return "transfer"
+            raise ConnectionResetError()
+        with mock.patch.object(dl.dns.query, "xfr", side_effect=xfr), \
+             mock.patch.object(dl.dns.zone, "from_xfr", return_value=mock.Mock(nodes={})):
+            out = self.shown(dl.do_axfr, "example.test", R())
+        self.assertIn("SUCCEEDED on ns1.example.test [2001:db8::1]", out)
+
+    def test_cdn_ranges_names_and_reverse_dns(self):
+        for fields, want in (({"a": ["199.232.1.1"]}, {"Fastly"}),
+                             ({"a": ["76.76.21.21"]}, {"Vercel"}),
+                             ({"cname": ["7db0c515ced5a8a7.vercel-dns.com."]}, {"Vercel"}),
+                             ({"cname": ["x.vercel-dns-017.com."]}, {"Vercel"}),
+                             ({"ptr": ["server-18-65-194-21.dub2.r.cloudfront.net"]}, {"AWS CloudFront"}),
+                             ({"a": ["208.109.80.1"]}, set())):  # GoDaddy, next to Sucuri
+            self.assertEqual(dl.detect_cdn(fields), want, fields)
+
+    class Reverse:
+        """example.test is at 18.65.194.21, whose reverse DNS is CloudFront's."""
+        def resolve(self, name, rtype):
+            if rtype == "A" and str(name) == "example.test":
+                return ["18.65.194.21"]
+            if rtype == "PTR" and str(name) == "21.194.65.18.in-addr.arpa.":
+                class Ptr(str):
+                    target = "server-18-65-194-21.dub2.r.cloudfront.net."
+                return [Ptr(Ptr.target)]
+            raise dl.dns.resolver.NoAnswer()
+
+    def test_both_cdn_checks_look_up_reverse_dns(self):
+        self.assertIn("AWS CloudFront", self.shown(dl.do_cdn_detect, "example.test", self.Reverse()))
+        dns_results = {"A": {"status": "ok", "records": [(60, "18.65.194.21", {})]},
+                       "NS": {"status": "noanswer"}, "CNAME": {"status": "noanswer"}}
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=OSError), \
+             mock.patch.object(dl, "http_check_one", side_effect=OSError), \
+             mock.patch.object(dl, "dmarc_lookup", return_value=([], "example.test")):
+            row = dl.collect_summary_row("example.test", dns_results, self.Reverse(), 1)
+        self.assertEqual(row["cdn"], "AWS CloudFront")
+
+    def test_no_such_record_is_a_timed_answer(self):
+        for exc, failed in ((dl.dns.resolver.NoAnswer(), False), (dl.dns.resolver.NXDOMAIN(), False),
+                            (dl.dns.exception.Timeout(), True)):
+            with mock.patch.object(dl, "build_resolver", return_value=FakeAddrResolver(exc=exc)):
+                _, ms, err = dl.time_query("x", "192.0.2.1", "example.test", "A", 1)
+            self.assertEqual(err is not None, failed, exc)
+            self.assertGreaterEqual(ms, 0)
+
+    def headers(self, text, refused=()):
+        def check(rev, rbl, resolver):
+            return (rbl, None, "refused") if rbl in refused else (rbl, False, None)
+        with mock.patch.object(dl, "rbl_check_one", side_effect=check):
+            return self.shown(dl.do_mail_headers, text)
+
+    def test_header_check_names_the_lists_that_refused(self):
+        out = self.headers("X-Originating-IP: [8.8.4.4]\n", refused={"zen.spamhaus.org"})
+        self.assertIn("no answer from zen.spamhaus.org", out)
+        self.assertNotIn("clean", out)
+        self.assertIn("clean", self.headers("X-Originating-IP: [8.8.4.4]\n"))
+
+    def test_belarus_host_and_ipv6_sender(self):
+        out = self.headers("Received: from mail.tut.by (mail.tut.by [IPv6:2001:db8::1]) by mx.example.test with ESMTP\n")
+        self.assertRegex(out, r"mail\.tut\.by  .*→.*  mx\.example\.test")
+        self.assertIn("No public IPv4 sender address", out)
+
+    def test_failed_lookups_do_not_make_a_poor_score(self):
+        out = self.shown(dl.do_mail_audit, "example.test", FailedLookupTests.Down())
+        self.assertIn("score incomplete — lookup failed for SPF, DMARC, DKIM", out)
+        self.assertNotIn("Poor", out)
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."):
+            out = self.shown(dl.do_mail_audit, "example.test", FakeHostResolver({}))
+        self.assertIn("0/3  Poor", out)
+
+    def test_spf_counts_lookups_in_included_records(self):
+        six = "v=spf1 " + " ".join(f"a:h{i}.test" for i in range(6)) + " -all"
+        txt = {"one.test": six, "two.test": six, "loop.test": "v=spf1 include:loop.test -all",
+               "after.test": six}
+
+        class R:
+            def resolve(self, name, rtype):
+                if name == "down.test":
+                    raise dl.dns.exception.Timeout()
+                if name not in txt:
+                    raise dl.dns.resolver.NXDOMAIN()
+                return [FakeTXT(txt[name])]
+        self.assertEqual(dl.spf_lookup_count("v=spf1 include:one.test include:two.test -all", R()), (14, 0))
+        found = dl.parse_spf("v=spf1 include:one.test include:two.test -all", R())
+        self.assertTrue(any("limit is 10" in m for _, m in found))
+        self.assertEqual(dl.spf_lookup_count("v=spf1 include:down.test -all", R()), (1, 1))
+        self.assertGreater(dl.spf_lookup_count("v=spf1 include:loop.test -all", R())[0], 50)
+        # redirect= is followed only when there is no "all".
+        self.assertEqual(dl.spf_lookup_count("v=spf1 redirect=after.test", R())[0], 7)
+        self.assertEqual(dl.spf_lookup_count("v=spf1 redirect=after.test -all", R())[0], 1)
+
+    def test_a_wildcard_that_changes_is_called_out(self):
+        class Rotating:
+            def resolve(self, name, rtype):
+                if rtype == "A":
+                    return [f"192.0.2.{len(name) if not name.startswith('nx-') else next(n)}"]
+                raise dl.dns.resolver.NXDOMAIN()
+        n = iter((101, 102, 103))
+        out = self.shown(dl.do_subdomain_check, "example.test", Rotating())
+        self.assertIn("changes from name to name", out)
+
+    def test_watch_failed_first_lookup_is_not_a_change_later(self):
+        ok = lambda ip: {"A": {"status": "ok", "records": [(1, ip, None)]}}
+        polls = iter([{"A": {"status": "error", "msg": "x"}}, ok("192.0.2.1"), ok("192.0.2.2")])
+        with mock.patch.object(dl, "query_domain", side_effect=lambda *a: next(polls)), \
+             mock.patch.object(dl.time, "sleep", side_effect=[None, None, KeyboardInterrupt()]):
+            out = self.shown(dl.do_watch, ["example.test"], ["A"], None, 1, argparse.Namespace(hide_empty=False))
+        self.assertEqual(out.count("No changes"), 1)
+        self.assertEqual(out.count("CHANGE DETECTED"), 1)
+
+    def test_email_addresses_and_lists_are_not_domains(self):
+        for name in ("info@example.com", "a.com,b.com", "example.com?x"):
+            self.assertIsNone(dl.to_ascii_domain(name), name)
+
+    def test_redirected_output_is_utf8(self):
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="cp1252")
+        keep_colors(self)
+        with mock.patch("sys.argv", ["dns_lookup.py", "example.test", "-r", "A"]), \
+             mock.patch.object(dl, "load_config", return_value=configparser.ConfigParser()), \
+             mock.patch.object(dl, "query_domain", return_value={"A": {"status": "noanswer"}}), \
+             contextlib.redirect_stdout(out):
+            dl.main()
+        out.flush()
+        self.assertIn("┌", raw.getvalue().decode("utf-8"))
 
 
 class PrivateNameserverTests(unittest.TestCase):

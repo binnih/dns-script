@@ -133,17 +133,17 @@ python3 dns_lookup.py example.com -r A MX TXT
 Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colour-coded: green (>90 days), yellow (<90), red (<30). Requires `python-whois`.
 
 ### Mail audit (`--mail-audit`)
-**SPF** — detects `+all` / `~all` / `-all`, lists includes, warns if lookup count exceeds the RFC limit of 10. A record with no `all` but a `redirect=` is complete, not broken (RFC 7208 §6.1) — `sap.com`, `web.de` and `gmx.net` all publish one.  
+**SPF** — detects `+all` / `~all` / `-all`, lists includes, warns if the lookup count, included records counted too, exceeds the RFC limit of 10. A record with no `all` but a `redirect=` is complete, not broken (RFC 7208 §6.1) — `sap.com`, `web.de` and `gmx.net` all publish one.  
 **DMARC** — reports policy (`none`/`quarantine`/`reject`), `pct=` coverage, missing `rua=`.  
 **DKIM** — detects the mail provider from MX/SPF and probes its known selectors first, then 52 common ones plus year-named selectors (`2026`, `dkim2026` and the two years before). Flags revoked keys (empty `p=`), collapses a `*._domainkey` wildcard (spotted by probing a made-up selector) into one line instead of one hit per selector, and selectors whose CNAME is published but resolves to nothing — in Microsoft 365 that normally means the `selector1`/`selector2` CNAMEs were created but DKIM signing was never enabled for the domain. Selectors cannot be enumerated via DNS, so when none matches it asks whether `_domainkey.<domain>` exists at all (RFC 8020). NOERROR means keys are published under a selector it could not guess, shown as `unguessed` in the summary table. NXDOMAIN is reported as "probably nothing published" but stays inconclusive, because some DNS hosts (AWS Route 53, for one) answer NXDOMAIN there even when selectors exist. A random sibling name is queried as a control, so wildcards and servers that answer NOERROR for everything do not produce a false "present".  
 `--mail-audit` probes all 58 selectors. The `--summary` table stops after the 25 most likely ones, because guessing the whole list costs about 60 DNS queries per domain and a few hundred domains then hammer the resolver hard enough to be rate-limited — which shows up as `?` and reads as the domain's fault. `?` already means "unknown", so pass `--mail-audit` or `--dkim-selector` when you need certainty for one domain.  
-**Deliverability score** — combined 0–3 rating (Poor / Weak / Fair / Good).
+**Deliverability score** — combined 0–3 rating (Poor / Weak / Fair / Good). When a lookup failed it says "incomplete" instead of giving a score.
 
 ### Email header analyser (`--mail-headers`)
-Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and does a quick RBL check on the originating IP. Useful when a client reports mail going to spam.
+Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and does a quick RBL check on the originating IP (IPv4 only; it says so when there is none). Useful when a client reports mail going to spam.
 
 ### Zone transfer (`--axfr`)
-Attempts AXFR against every IP of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe. A subdomain or an alias (CNAME) is not a zone of its own, so the check names the zone to test instead.
+Attempts AXFR against every IPv4 and IPv6 address of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe. That includes IPv6 addresses when this machine has no IPv6. A subdomain or an alias (CNAME) is not a zone of its own, so the check names the zone to test instead.
 
 ### Subdomain verification (`--verify-subdomains`)
 Needs a working zone transfer, so run it from a host your nameservers allow AXFR from. Or transfer the zone where that is allowed, save it, and verify from the file anywhere:
@@ -160,7 +160,7 @@ python3 dns_lookup.py example.com --zone-file example.com.txt
 | `DANGLING` | CNAME target outside the zone does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
 | `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner, or its address lookup failed (the detail says so; run it again) |
 | `INTERNAL` | Points to a non-public IP (private, loopback, CGNAT…) — leaks internal addressing. Not probed directly, though the web check uses the system resolver and follows redirects, so split-horizon DNS can still reach internal hosts. |
-| `DEAD` | No address, a CNAME to a missing name in the zone itself (nobody else can create it), or nothing answers on 80/443 or the name's own service ports |
+| `DEAD` | No address, a CNAME to a missing name in the zone itself (nobody else can create it), or nothing accepts a connection on 80/443 or the name's own service ports |
 | `LIKELY` | Same IP, /24 (/48 for IPv6), or reverse DNS under the domain as the apex |
 | `OWNED` | A trusted certificate covers the exact name, or it redirects to the domain |
 
@@ -194,19 +194,19 @@ Connects to port 443 and inspects the certificate: negotiated TLS protocol versi
 Verifies the full certificate chain (leaf + intermediates + root). Catches misconfigured servers that work in browsers but break on some mail clients or APIs. Uses `openssl` CLI if available, falls back to the Python `ssl` module.
 
 ### Blacklist / RBL (`--rbl`)
-Checks the domain's A record IPs in parallel against 4 lists: Spamhaus ZEN (which covers SBL, XBL/CBL and PBL), SpamCop, Barracuda and UCEPROTECT. Only genuine listing responses (`127.0.0.x`) count as a hit; blocked or rate-limited replies are reported as "could not be checked" rather than false positives. Note that Spamhaus and some other lists refuse queries from large public resolvers — for accurate results, point `--resolver` at a private/local resolver.
+Checks the domain's A record IPs in parallel against 4 lists: Spamhaus ZEN (which covers SBL, XBL/CBL and PBL), SpamCop, Barracuda and UCEPROTECT. Only genuine listing responses (`127.0.0.x`) count as a hit; blocked or rate-limited replies are reported as "could not be checked" rather than false positives. Some lists tell public resolvers "not listed" for every address (Spamhaus does it to 8.8.8.8), so before a list counts as clean it must answer for the test address `127.0.0.2`, which every list carries (RFC 5782); add only lists that do to `extra_lists`. Note that Spamhaus and some other lists refuse queries from large public resolvers — for accurate results, point `--resolver` at a private/local resolver.
 
 ### CDN / hosting detection (`--cdn`)
-Identifies provider from NS, A, and CNAME patterns. Covers Cloudflare, AWS CloudFront, Azure, Fastly, Akamai, Google Cloud, Vercel, Netlify, GitHub Pages, Bunny CDN, and Sucuri.
+Identifies provider from NS, A and CNAME records and the reverse DNS name of the first address. Covers Cloudflare, AWS CloudFront, Azure, Fastly, Akamai, Google Cloud, Vercel, Netlify, GitHub Pages, Bunny CDN, and Sucuri.
 
 ### MX port check (`--mx-ports`)
-Resolves each MX host and tests ports 25 (SMTP), 465 (SMTPS), and 587 (Submission) for connectivity. A null MX (a single target of `.`, RFC 7505) is reported as a deliberate "this domain accepts no mail", not as a host that failed to resolve.
+Resolves each MX host and tests ports 25 (SMTP), 465 (SMTPS), and 587 (Submission) for connectivity. With no MX record at all, mail goes to the domain's own address (RFC 5321 §5.1). A null MX (a single target of `.`, RFC 7505) is reported as a deliberate "this domain accepts no mail", not as a host that failed to resolve.
 
 ### Port scan (`--portscan`)
 Tests 20 common ports on each A record IP: 21/FTP, 22/SSH, 25/SMTP, 53/DNS, 80/HTTP, 443/HTTPS, 3306/MySQL, 3389/RDP, 5432/PostgreSQL, 6379/Redis, and more. Flags sensitive ports that are open.
 
 ### Subdomain probe (`--subdomains`)
-Probes 50+ common subdomains (`www`, `mail`, `api`, `vpn`, `admin`, `staging`, `git`, `grafana`, etc.) in parallel for A/AAAA/CNAME records.
+Probes 50+ common subdomains (`www`, `mail`, `api`, `vpn`, `admin`, `staging`, `git`, `grafana`, etc.) in parallel for A/AAAA/CNAME records. Three made-up names are tried first: if they resolve, a wildcard record answers for every name, and the report says which names gave the same answer, or that the wildcard's answer changes from name to name and the list cannot be trusted.
 
 ### DNS timing (`--dns-timing`)
 Measures A record query response time across 6 public resolvers plus authoritative nameservers. Displays an ASCII bar chart — green <100ms, yellow <250ms, red >250ms.
@@ -230,10 +230,10 @@ Finds the CAA set a certificate authority would use: the name's own records, or 
 After processing all domains, prints a compact one-line-per-domain table showing A record, SSL days remaining (negative when expired, `untrusted` for self-signed or wrong-name certificates), HTTP status, DMARC policy (`*` = inherited from the parent domain), DKIM selector found, RBL status, and CDN/hosting provider. Colour-coded for quick scanning. Most useful with `-f domains.txt`.
 
 ### Watch mode (`--watch N`)
-Re-queries every N seconds and prints only what changed — added values in green, removed in red. First run shows full results; subsequent runs show diffs only. Ctrl+C to stop.
+Re-queries every N seconds and prints only what changed — added values in green, removed in red. First run shows full results; subsequent runs show diffs only. A failed lookup is not a change. Ctrl+C to stop.
 
 ### Compare mode (`--compare A B`)
-Queries two domains and prints a side-by-side table for all record types. Identical values are green; values unique to one side are highlighted in red. A summary line lists which types differ. The table auto-sizes to the terminal width.
+Queries two domains and prints a side-by-side table for all record types. Identical values are green; values unique to one side are highlighted in red. A summary line lists which types differ, and which could not be compared because a lookup failed. The table auto-sizes to the terminal width.
 
 ### Config file (`--init-config`)
 Creates `~/.dns_lookup.conf` with commented defaults. Edit it to set a preferred resolver, default timeout, always-on checks, and extra RBL/subdomain lists. CLI flags always override config values.
@@ -342,7 +342,8 @@ faked, so the suite needs no network and runs in well under a second.
 - Propagation, RBL, subdomain, port scan, and timing checks run in parallel for speed.
 - `--resolver` accepts both IPs and hostnames (e.g. `ns1-37.azure-dns.com`).
 - A lookup that fails (timeout, SERVFAIL) is reported as failed, never as a missing record.
-- URLs, names with a port and names with `ß` are skipped with a warning: give `example.com`, and the `xn--` form for `ß`. The `-f` file must be UTF-8.
+- An alias (CNAME) whose target is gone is shown as such, not as a domain that does not exist.
+- URLs, email addresses, names with a port and names with `ß` are skipped with a warning: give `example.com`, and the `xn--` form for `ß`. The `-f` file must be UTF-8.
 - Warnings about skipped names and types go to stderr, so `--json` output stays valid JSON.
 - Control characters in records, certificates, WHOIS and mail headers are shown as `�`, so they cannot alter the terminal.
 - `--mail-headers` reads from stdin — pipe a file or paste interactively.
