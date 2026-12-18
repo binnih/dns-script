@@ -327,11 +327,19 @@ python3 -m unittest discover
 ```
 
 The tests run on every push and pull request by `.github/workflows/tests.yml`
-against Python 3.11, 3.13 and 3.14. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
+against Python 3.11, 3.13 and 3.14 on Linux, and 3.14 on Windows. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
 parsing and the DMARC parent fallback, RBL responses, CDN ranges, AXFR and
 SSL verdicts, redirects, email headers, wildcard handling, watch diffs, the
 summary columns, config handling and IDN names. DNS and network calls are
-faked, so the suite needs no network and runs in well under a second.
+faked, so the suite needs no network and runs in about a second.
+
+```bash
+python3 live_checks.py
+```
+
+This runs the checks against real public domains instead and looks for the right
+answer. It needs the network. `.github/workflows/live.yml` runs it on Windows on
+every push to `main`, apart from the tests, since an outage elsewhere can fail it.
 
 ---
 

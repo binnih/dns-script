@@ -1552,10 +1552,10 @@ class DecodeDerCertTests(unittest.TestCase):
         self.assertIsNotNone(dl.cert_days_left(cert["notAfter"]))
 
     def test_it_leaves_no_temp_file_behind(self):
-        before = set(os.listdir(tempfile.gettempdir()))
-        dl._decode_der_cert(self.der())
-        self.assertFalse({f for f in os.listdir(tempfile.gettempdir())
-                          if f.endswith(".pem")} - before)
+        # A folder of its own: another run of this suite may be using the shared one.
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(tempfile, "tempdir", d):
+            dl._decode_der_cert(self.der())
+            self.assertEqual(os.listdir(d), [])
 
     def test_a_future_python_without_the_private_api_says_so(self):
         class NoApi:
@@ -2733,6 +2733,17 @@ class ThirdAuditTests(unittest.TestCase):
                 f.write("\ufeff[subdomains]\nextra_subs = verðskrá\n".encode())
             with mock.patch.object(dl, "CONFIG_PATH", path):
                 self.assertEqual(dl.load_config()["subdomains"]["extra_subs"], "verðskrá")
+
+    def test_piped_mail_headers_are_read_as_utf8(self):
+        import subprocess
+        import sys
+        # Í is C3 8D in UTF-8, and 8D is no letter at all in Windows' cp1252.
+        done = subprocess.run([sys.executable, "dns_lookup.py", "--mail-headers"],
+                              input="Subject: Íslenska ".encode() + b"\xcd\n", capture_output=True,
+                              cwd=os.path.dirname(os.path.abspath(__file__)), timeout=30,
+                              env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Íslenska \ufffd", done.stdout.decode())
 
     def test_redirected_output_is_utf8(self):
         raw = io.BytesIO()
