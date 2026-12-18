@@ -508,32 +508,39 @@ SPF_ALL = re.compile(r"(?:^|\s)([+~?-]?)all(?:\s|$)", re.IGNORECASE)
 # Each of these costs a DNS lookup, bare or with a value ("a", "mx:h", "a/24").
 SPF_LOOKUP = re.compile(r"(?:^|\s)(?:[+~?-]?(?:include|a|mx|ptr|exists)(?=[:/\s]|$)|redirect=)",
                         re.IGNORECASE)
-SPF_NESTED = re.compile(r"(?:^|\s)(?:[+~?-]?include:|(redirect)=)(\S+)", re.IGNORECASE)
+SPF_NESTED = re.compile(r"(?:^|\s)(?:[+~?-]?include:|redirect=)(\S+)", re.IGNORECASE)
 
 
 def spf_lookup_count(txt, resolver=None):
-    """(DNS lookups, records not read) to evaluate an SPF record in full.
+    """(DNS lookups, records not read, names without SPF) to evaluate an SPF record in full.
 
     Lookups inside included records count towards the limit of 10 as well
     (RFC 7208 §4.6.4). Without a resolver only txt itself is counted.
     Stops past 50, so records that include each other in a circle end too.
     """
-    total, unread, queue = 0, 0, [txt]
+    total, unread, missing, queue = 0, 0, [], [txt]
     while queue:
         rec = queue.pop(0)
+        end = SPF_ALL.search(rec)
+        if end:  # receivers ignore what follows "all", and redirect= anywhere next to it
+            rec = re.sub(r"\sredirect=\S+", "", rec[:end.start()], flags=re.IGNORECASE)
         total += len(SPF_LOOKUP.findall(rec))
         if resolver is None or total > 50:
             break
-        for redirect, target in SPF_NESTED.findall(rec):
-            if "%" in target or (redirect and SPF_ALL.search(rec)):
-                continue  # a macro depends on the mail; redirect= is ignored next to "all"
+        for target in SPF_NESTED.findall(rec):
+            if "%" in target:
+                continue  # a macro depends on the mail
             try:
-                queue += [t for t in map(decode_txt, resolver.resolve(target, "TXT")) if is_spf(t)]
+                nested = [t for t in map(decode_txt, resolver.resolve(target, "TXT")) if is_spf(t)]
             except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-                pass
+                nested = []
             except Exception:
                 unread += 1
-    return total, unread
+                continue
+            queue += nested
+            if not nested and target not in missing:
+                missing.append(target)
+    return total, unread, missing
 
 
 def parse_spf(txt, resolver=None):
@@ -560,7 +567,9 @@ def parse_spf(txt, resolver=None):
     for r in re.findall(r"redirect=(\S+)", txt):
         findings.append(("info", f"Redirects to: {r}"))
 
-    lc, unread = spf_lookup_count(txt, resolver)
+    lc, unread, missing = spf_lookup_count(txt, resolver)
+    for name in missing:  # RFC 7208 §5.2 and §6.1: PermError
+        findings.append(("fail", f"Includes {name}, which has no SPF record — receivers may reject the whole record"))
     if lc > 10:
         findings.append(("warn", f"~{lc} DNS lookups, included records counted — SPF limit is 10, may cause PermError"))
     if unread:
@@ -950,7 +959,8 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
         print_findings(spf_findings)
 
     # Mail deliverability score
-    spf_score  = 1 if any(l == "ok" for l, _ in spf_findings) else 0
+    spf_levels = {l for l, _ in spf_findings}
+    spf_score  = 1 if "ok" in spf_levels and "fail" not in spf_levels else 0
     dmarc_score = 0
     dkim_score  = 0
 
@@ -1080,15 +1090,18 @@ def do_axfr(domain, resolver):
     any_success = False
     untested = 0
     for ns in ns_list:
-        try:
-            ns_ips = resolve_ips(ns, resolver) + resolve_ips(ns, resolver, "AAAA")
-        except Exception as e:
-            untested += 1
-            print(f"  {warn(f'{ns}: could not test — address lookup failed: {e}')}")
-            continue
+        # One failed lookup must not stop the test of the other kind's addresses.
+        ns_ips, lookup_failed = [], False
+        for rtype in ("A", "AAAA"):
+            try:
+                ns_ips += resolve_ips(ns, resolver, rtype)
+            except Exception as e:
+                lookup_failed = True
+                print(f"  {warn(f'{ns}: {rtype} lookup failed, those addresses not tested: {e}')}")
         if not ns_ips:
             untested += 1
-            print(f"  {warn(f'{ns}: could not test — no A or AAAA record')}")
+            if not lookup_failed:
+                print(f"  {warn(f'{ns}: could not test — no A or AAAA record')}")
             continue
         # Every address, not just the first: AXFR open on the second IP of a
         # multi-homed nameserver is just as open, and testing one address only
@@ -1111,7 +1124,10 @@ def do_axfr(domain, resolver):
                     print(f"  {warn(f'{where}: could not test — {err}')}")
                 continue
             print(f"  {C.YELLOW}{C.BOLD}?  ZONE TRANSFER SUCCEEDED on {where} — is this host meant to be allowed?{C.RESET}")
-            zone = zone or z
+            opened = True
+            if zone is not None:
+                continue  # the records were printed for the first open address
+            zone = z
             names = sorted(z.nodes.keys())
             for name in names[:50]:
                 node = z[name]
@@ -1120,10 +1136,9 @@ def do_axfr(domain, resolver):
                         print(f"  {C.YELLOW}  {name}.{domain}.  {rdataset.ttl}  {rdataset.rdtype}  {rdata}{C.RESET}")
             if len(names) > 50:
                 print(f"  {C.DIM}  ... and {len(names) - 50} more records{C.RESET}")
-            opened = True
         if opened:
             any_success = True
-        elif refused == len(ns_ips):
+        elif refused == len(ns_ips) and not lookup_failed:
             print(f"  {ok(f'AXFR refused by {ns}')}")
         else:
             # One address answered neither way, so this nameserver is untested:
@@ -3196,23 +3211,25 @@ def do_watch(domains, types, resolver, interval, args):
             for domain in domains:
                 results = query_domain(domain, types, resolver)
                 # A failed query says nothing about the records: leave it out, so
-                # one timeout doesn't show as a change and back. The first real
-                # answer for a type is the starting point, not a change.
-                known = prev.setdefault(domain, {})
-                flat  = {t: v for t, v in flatten_results(results).items()
-                         if results[t]["status"] != "error"}
-                prev[domain] = known = {**flat, **known}
-                flat = {**known, **flat}
+                # one timeout doesn't show as a change and back.
+                known = prev.get(domain, {})
+                flat  = {**known, **{t: v for t, v in flatten_results(results).items()
+                                     if results[t]["status"] != "error"}}
+                prev[domain] = flat
 
                 if first_run:
                     print_domain_header(domain)
                     display_results(domain, results, hide_empty=args.hide_empty)
                 else:
-                    added, removed = diff_results(known, flat)
+                    # A type that failed until now: show it, but not as a change.
+                    for t in flat:
+                        if t not in known:
+                            print(f"  {C.GREEN}{domain}  {t} answers now: {', '.join(flat[t])}{C.RESET}")
+                            any_change = True
+                    added, removed = diff_results({**flat, **known}, flat)
                     if added or removed:
                         print(f"\n  {C.BOLD}{C.WHITE}{domain}{C.RESET}")
                         print_diff(added, removed)
-                        prev[domain] = flat
                         any_change = True
 
             if not first_run and not any_change:

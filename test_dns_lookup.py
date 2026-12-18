@@ -38,6 +38,11 @@ class FakeAnswer(list):
         self.qname, self.canonical_name = name, owner or name
 
 
+def ipv4_only(ips):
+    """A resolve_ips that finds these A records and no AAAA."""
+    return lambda name, resolver, rtype="A": ips if rtype == "A" else []
+
+
 class FakeTXT:
     """Stands in for dnspython's TXT rdata, which exposes .strings as bytes."""
 
@@ -726,7 +731,7 @@ class AxfrVerdictTests(unittest.TestCase):
     def run_axfr(self, error):
         out = io.StringIO()
         with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test", "ns2.test"]), \
-             mock.patch.object(dl, "resolve_ips", return_value=["192.0.2.1"]), \
+             mock.patch.object(dl, "resolve_ips", side_effect=ipv4_only(["192.0.2.1"])), \
              mock.patch.object(dl.dns.query, "xfr", side_effect=error), \
              contextlib.redirect_stdout(out):
             dl.do_axfr("example.test", None)
@@ -746,8 +751,7 @@ class AxfrVerdictTests(unittest.TestCase):
         out = io.StringIO()
         zone = mock.Mock(nodes={})
         with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test"]), \
-             mock.patch.object(dl, "resolve_ips",
-                               return_value=["192.0.2.1", "192.0.2.2"]), \
+             mock.patch.object(dl, "resolve_ips", side_effect=ipv4_only(["192.0.2.1", "192.0.2.2"])), \
              mock.patch.object(dl.dns.query, "xfr", side_effect=[first, second]), \
              mock.patch.object(dl.dns.zone, "from_xfr", return_value=zone), \
              contextlib.redirect_stdout(out):
@@ -2164,7 +2168,7 @@ x.test.\t3600\tIN\tSOA\tns1.x.test. admin.x.test. 1 3600 600 86400 300
     def test_axfr_hands_back_the_zone(self):
         zone = mock.Mock(nodes={})
         with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test"]), \
-             mock.patch.object(dl, "resolve_ips", return_value=["192.0.2.1"]), \
+             mock.patch.object(dl, "resolve_ips", side_effect=ipv4_only(["192.0.2.1"])), \
              mock.patch.object(dl.dns.query, "xfr", return_value="transfer"), \
              mock.patch.object(dl.dns.zone, "from_xfr", return_value=zone), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -2562,6 +2566,36 @@ class ThirdAuditTests(unittest.TestCase):
             out = self.shown(dl.do_axfr, "example.test", R())
         self.assertIn("SUCCEEDED on ns1.example.test [2001:db8::1]", out)
 
+    def axfr_v4_only(self, xfr):
+        """The nameserver's AAAA lookup fails; its A record is fine."""
+        class R:
+            def resolve(self, name, rtype):
+                if rtype == "NS":
+                    return FakeAnswer([mock.Mock(target="ns1.example.test.")])
+                if rtype == "A":
+                    return ["192.0.2.1"]
+                raise dl.dns.resolver.NoNameservers()
+        with mock.patch.object(dl.dns.query, "xfr", side_effect=xfr), \
+             mock.patch.object(dl.dns.zone, "from_xfr", return_value=mock.Mock(nodes={})):
+            return self.shown(dl.do_axfr, "example.test", R())
+
+    def test_axfr_failed_ipv6_lookup_still_tests_ipv4(self):
+        self.assertIn("SUCCEEDED on ns1.example.test", self.axfr_v4_only(["transfer"]))
+        out = self.axfr_v4_only(ConnectionResetError())
+        self.assertIn("AAAA lookup failed", out)
+        self.assertIn("Could not test 1 of 1", out)
+        self.assertNotIn("good", out)
+
+    def test_axfr_prints_the_records_once(self):
+        zone = dl.dns.zone.from_text("www 60 IN A 192.0.2.9", origin="example.test", check_origin=False)
+        with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test", "ns2.test"]), \
+             mock.patch.object(dl, "resolve_ips", side_effect=ipv4_only(["192.0.2.1"])), \
+             mock.patch.object(dl.dns.query, "xfr", return_value="transfer"), \
+             mock.patch.object(dl.dns.zone, "from_xfr", return_value=zone):
+            out = self.shown(dl.do_axfr, "example.test", None)
+        self.assertEqual(out.count("SUCCEEDED"), 2)
+        self.assertEqual(out.count("192.0.2.9"), 1)
+
     def test_cdn_ranges_names_and_reverse_dns(self):
         for fields, want in (({"a": ["199.232.1.1"]}, {"Fastly"}),
                              ({"a": ["76.76.21.21"]}, {"Vercel"}),
@@ -2637,14 +2671,32 @@ class ThirdAuditTests(unittest.TestCase):
                 if name not in txt:
                     raise dl.dns.resolver.NXDOMAIN()
                 return [FakeTXT(txt[name])]
-        self.assertEqual(dl.spf_lookup_count("v=spf1 include:one.test include:two.test -all", R()), (14, 0))
+        self.assertEqual(dl.spf_lookup_count("v=spf1 include:one.test include:two.test -all", R()), (14, 0, []))
         found = dl.parse_spf("v=spf1 include:one.test include:two.test -all", R())
         self.assertTrue(any("limit is 10" in m for _, m in found))
-        self.assertEqual(dl.spf_lookup_count("v=spf1 include:down.test -all", R()), (1, 1))
+        self.assertEqual(dl.spf_lookup_count("v=spf1 include:down.test -all", R()), (1, 1, []))
         self.assertGreater(dl.spf_lookup_count("v=spf1 include:loop.test -all", R())[0], 50)
         # redirect= is followed only when there is no "all".
         self.assertEqual(dl.spf_lookup_count("v=spf1 redirect=after.test", R())[0], 7)
-        self.assertEqual(dl.spf_lookup_count("v=spf1 redirect=after.test -all", R())[0], 1)
+        self.assertEqual(dl.spf_lookup_count("v=spf1 redirect=after.test -all", R())[0], 0)
+        # Exactly ten, with parts receivers never look at: no warning.
+        ten = "v=spf1 " + " ".join(f"a:h{i}.test" for i in range(10))
+        self.assertEqual(dl.spf_lookup_count(ten + " redirect=after.test -all a:late.test", R())[0], 10)
+        self.assertEqual(dl.spf_lookup_count(ten + " a:x.test -all", R())[0], 11)
+
+    def test_include_without_an_spf_record_is_a_failure(self):
+        class R:
+            def resolve(self, name, rtype):
+                if rtype == "TXT" and name == "example.test":
+                    return [FakeTXT("v=spf1 include:gone.test include:other.test -all")]
+                if rtype == "TXT" and name == "other.test":
+                    return [FakeTXT("not spf")]
+                raise dl.dns.resolver.NXDOMAIN()
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."):
+            out = self.shown(dl.do_mail_audit, "example.test", R())
+        self.assertIn("Includes gone.test, which has no SPF record", out)
+        self.assertIn("Includes other.test, which has no SPF record", out)
+        self.assertIn("0/3  Poor", out)
 
     def test_a_wildcard_that_changes_is_called_out(self):
         class Rotating:
@@ -2662,8 +2714,10 @@ class ThirdAuditTests(unittest.TestCase):
         with mock.patch.object(dl, "query_domain", side_effect=lambda *a: next(polls)), \
              mock.patch.object(dl.time, "sleep", side_effect=[None, None, KeyboardInterrupt()]):
             out = self.shown(dl.do_watch, ["example.test"], ["A"], None, 1, argparse.Namespace(hide_empty=False))
-        self.assertEqual(out.count("No changes"), 1)
+        self.assertEqual(out.count("A answers now: 192.0.2.1"), 1)
+        self.assertNotIn("No changes", out)
         self.assertEqual(out.count("CHANGE DETECTED"), 1)
+        self.assertIn("+  A         192.0.2.2", out.replace("\033[0m", ""))
 
     def test_email_addresses_and_lists_are_not_domains(self):
         for name in ("info@example.com", "a.com,b.com", "example.com?x"):
