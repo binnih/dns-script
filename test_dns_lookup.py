@@ -2587,14 +2587,17 @@ class ThirdAuditTests(unittest.TestCase):
         self.assertNotIn("good", out)
 
     def test_axfr_prints_the_records_once(self):
-        zone = dl.dns.zone.from_text("www 60 IN A 192.0.2.9", origin="example.test", check_origin=False)
+        zone = dl.dns.zone.from_text("www 60 IN A 192.0.2.9\n@ 60 IN MX 10 mail", origin="example.test",
+                                     check_origin=False)
         with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test", "ns2.test"]), \
              mock.patch.object(dl, "resolve_ips", side_effect=ipv4_only(["192.0.2.1"])), \
              mock.patch.object(dl.dns.query, "xfr", return_value="transfer"), \
              mock.patch.object(dl.dns.zone, "from_xfr", return_value=zone):
             out = self.shown(dl.do_axfr, "example.test", None)
         self.assertEqual(out.count("SUCCEEDED"), 2)
-        self.assertEqual(out.count("192.0.2.9"), 1)
+        self.assertEqual(out.count("www.example.test.  60  A  192.0.2.9"), 1)
+        # Full names and type names, as dig prints them; "@" is the domain itself.
+        self.assertIn("  example.test.  60  MX  10 mail.example.test.", out)
 
     def test_cdn_ranges_names_and_reverse_dns(self):
         for fields, want in (({"a": ["199.232.1.1"]}, {"Fastly"}),

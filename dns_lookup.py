@@ -1130,12 +1130,13 @@ def do_axfr(domain, resolver):
             zone = z
             names = sorted(z.nodes.keys())
             for name in names[:50]:
-                node = z[name]
-                for rdataset in node.rdatasets:
+                for rdataset in z[name].rdatasets:
+                    rtype = dns.rdatatype.to_text(rdataset.rdtype)
                     for rdata in rdataset:
-                        print(f"  {C.YELLOW}  {name}.{domain}.  {rdataset.ttl}  {rdataset.rdtype}  {rdata}{C.RESET}")
+                        value = rdata.to_text(origin=z.origin, relativize=False)
+                        print(f"  {C.YELLOW}  {name.derelativize(z.origin)}  {rdataset.ttl}  {rtype}  {value}{C.RESET}")
             if len(names) > 50:
-                print(f"  {C.DIM}  ... and {len(names) - 50} more records{C.RESET}")
+                print(f"  {C.DIM}  ... and {len(names) - 50} more names{C.RESET}")
         if opened:
             any_success = True
         elif refused == len(ns_ips) and not lookup_failed:
