@@ -278,6 +278,9 @@ python3 dns_lookup.py example.com --mail-audit --dkim-selector selector1
 # Analyse raw email headers (paste when prompted, Ctrl+D to finish)
 python3 dns_lookup.py --mail-headers
 
+# The same from the clipboard on a Mac, where a terminal hangs on very long lines
+pbpaste | python3 dns_lookup.py --mail-headers
+
 # Check SSL cert and full chain
 python3 dns_lookup.py example.com --ssl --cert-chain
 

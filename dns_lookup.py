@@ -2292,8 +2292,12 @@ def unfold_headers(raw):
     space or tab. Hosts and IPs often sit on those continuation lines, so
     parsing line by line misses them.
     """
+    raw_lines = raw.splitlines()
+    # A terminal can turn each pasted CRLF into two line breaks.
+    if not any(l.strip() for l in raw_lines[1::2]):
+        raw_lines = raw_lines[::2]
     lines = []
-    for line in raw.splitlines():
+    for line in raw_lines:
         if line[:1] in (" ", "\t") and lines:
             lines[-1] += " " + line.strip()
         else:
@@ -2307,6 +2311,8 @@ def do_mail_headers(raw_headers=None, resolver=None):
 
     if raw_headers is None:
         print(f"  {C.DIM}Paste raw email headers below, then press Ctrl+D (or Ctrl+Z on Windows):{C.RESET}")
+        if sys.stdin.isatty():  # macOS takes no typed line of 1,024 characters or more
+            print(f"  {C.DIM}If Ctrl+D does nothing, a line is too long: press Ctrl+C and pipe the headers in.{C.RESET}")
         try:
             raw_headers = sys.stdin.read()
         except KeyboardInterrupt:
