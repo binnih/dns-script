@@ -143,7 +143,7 @@ Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colo
 Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and does a quick RBL check on the originating IP. Useful when a client reports mail going to spam.
 
 ### Zone transfer (`--axfr`)
-Attempts AXFR against every IP of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe.
+Attempts AXFR against every IP of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe. A subdomain or an alias (CNAME) is not a zone of its own, so the check names the zone to test instead.
 
 ### Subdomain verification (`--verify-subdomains`)
 Needs a working zone transfer, so run it from a host your nameservers allow AXFR from. Or transfer the zone where that is allowed, save it, and verify from the file anywhere:
@@ -158,7 +158,7 @@ python3 dns_lookup.py example.com --zone-file example.com.txt
 | Verdict | Meaning |
 |---|---|
 | `DANGLING` | CNAME target outside the zone does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
-| `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner |
+| `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner, or its address lookup failed (the detail says so; run it again) |
 | `INTERNAL` | Points to a non-public IP (private, loopback, CGNAT…) — leaks internal addressing. Not probed directly, though the web check uses the system resolver and follows redirects, so split-horizon DNS can still reach internal hosts. |
 | `DEAD` | No address, a CNAME to a missing name in the zone itself (nobody else can create it), or nothing answers on 80/443 or the name's own service ports |
 | `LIKELY` | Same IP, /24 (/48 for IPv6), or reverse DNS under the domain as the apex |
@@ -215,7 +215,7 @@ Measures A record query response time across 6 public resolvers plus authoritati
 Queries 6 public resolvers + authoritative NS in parallel and compares answers to consensus. Mismatches highlighted in red. When no answer is shared by more than half the servers, the domain almost certainly hands out IPs by location (geo-DNS/CDN), so differences are shown in yellow with a note instead. Defaults to A/AAAA/MX/NS; use `-r` to specify types.
 
 ### DNSSEC validation (`--dnssec`)
-Asks a validating resolver — the `--resolver` you gave, else Cloudflare's 1.1.1.1 — about the domain, and reads the DS record at the parent and the DNSKEY records in the zone with checking disabled, so broken signatures cannot hide them. For a subdomain, DS and DNSKEY are checked at the zone it belongs to. The verdict is one of: validated (AD flag set; the RRSIG signatures and their expiry dates are listed), not signed (a warning: DNSSEC is optional), signed but no DS at the parent, **broken** (a DS with no DNSKEY, or a SERVFAIL that goes away with checking disabled: validating resolvers cannot reach the domain), or a domain that does not exist. It also warns about outdated crypto that RFC 8624 retires: signing algorithms 1, 3, 5, 6, 7 and 12 (RSAMD5, DSA, RSASHA1, GOST) and SHA-1 or GOST DS digests. If 1.1.1.1 does not answer (some networks block it) and no `--resolver` was given, the check falls back to the system resolver and says so, since that resolver may not validate.
+Asks a validating resolver — the `--resolver` you gave, else Cloudflare's 1.1.1.1 — about the domain, and reads the DS record at the parent and the DNSKEY records in the zone with checking disabled, so broken signatures cannot hide them. For a subdomain, DS and DNSKEY are checked at the zone it belongs to. The verdict is one of: validated (AD flag set; the RRSIG signatures and their expiry dates are listed), not signed (a warning: DNSSEC is optional), signed but no DS at the parent, **broken** (a DS with no DNSKEY, or a SERVFAIL that goes away with checking disabled: validating resolvers cannot reach the domain), or a domain that does not exist. A name in a signed zone that is an alias (CNAME) into an unsigned one is reported as such: the answer as a whole cannot be validated. It also warns about outdated crypto that RFC 8624 retires: signing algorithms 1, 3, 5, 6, 7 and 12 (RSAMD5, DSA, RSASHA1, GOST) and SHA-1 or GOST DS digests. If 1.1.1.1 does not answer (some networks block it) and no `--resolver` was given, the check falls back to the system resolver and says so, since that resolver may not validate.
 
 ### Reverse DNS consistency (`--rdns`)
 For each A record IP: looks up the PTR record, forward-confirms the PTR hostname resolves back to the same IP, and checks whether the PTR matches the queried domain. Mismatches are a common cause of mail rejection.
@@ -341,6 +341,10 @@ faked, so the suite needs no network and runs in well under a second.
 - Domains with non-ASCII letters (`ísland.is`) are converted to punycode (`xn--sland-ysa.is`) for every check; headers show both forms.
 - Propagation, RBL, subdomain, port scan, and timing checks run in parallel for speed.
 - `--resolver` accepts both IPs and hostnames (e.g. `ns1-37.azure-dns.com`).
+- A lookup that fails (timeout, SERVFAIL) is reported as failed, never as a missing record.
+- URLs, names with a port and names with `ß` are skipped with a warning: give `example.com`, and the `xn--` form for `ß`. The `-f` file must be UTF-8.
+- Warnings about skipped names and types go to stderr, so `--json` output stays valid JSON.
+- Control characters in records, certificates, WHOIS and mail headers are shown as `�`, so they cannot alter the terminal.
 - `--mail-headers` reads from stdin — pipe a file or paste interactively.
 - `--cert-chain` uses the `openssl` CLI if installed, otherwise falls back to the Python `ssl` module.
 - `--compare` and `--mail-headers` do not require a domain argument.

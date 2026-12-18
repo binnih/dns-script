@@ -172,7 +172,7 @@ def format_record(rtype, rdata):
     if rtype == "SRV":
         return f"[prio {rdata.priority} w {rdata.weight}]  {rdata.target}:{rdata.port}"
     if rtype == "CAA":
-        return f"[flags {rdata.flags}]  {rdata.tag.decode()} = {rdata.value.decode()}"
+        return f"[flags {rdata.flags}]  {rdata.tag.decode()} = {printable(rdata.value.decode(errors='replace'))}"
     if rtype == "TXT":
         return decode_txt(rdata)
     return str(rdata)
@@ -200,7 +200,7 @@ def structure_record(rtype, rdata):
                 "port": rdata.port, "target": str(rdata.target).rstrip(".")}
     if rtype == "CAA":
         return {"flags": rdata.flags, "tag": rdata.tag.decode(),
-                "value": rdata.value.decode()}
+                "value": printable(rdata.value.decode(errors="replace"))}
     if rtype == "TXT":
         return {"value": decode_txt(rdata)}
     return {"value": str(rdata)}
@@ -213,6 +213,15 @@ def lookup(domain, rtype, resolver):
             for r in answers]
 
 
+def printable(text):
+    """Replace control characters (tab aside) in text someone else wrote.
+
+    Escape codes in a record or certificate could clear the screen or fake
+    output in the terminal, and a newline could fake a whole line.
+    """
+    return re.sub(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]", "\ufffd", str(text))
+
+
 def decode_txt(rdata):
     """Join all strings in a TXT record into a single string.
 
@@ -221,43 +230,75 @@ def decode_txt(rdata):
     instead would splice one into the middle of a long DKIM key or an SPF
     mechanism that happens to straddle the boundary.
     """
-    return "".join(
+    return printable("".join(
         p.decode(errors="replace") if isinstance(p, bytes) else p
         for p in rdata.strings
-    )
+    ))
 
 
 def resolve_ips(domain, resolver, rtype="A"):
-    """Return a list of IP strings for a domain, or [] on failure."""
+    """IP strings for a domain; [] when it has none. A failed lookup raises:
+    a timeout says nothing about whether the record exists."""
     try:
         return [str(r) for r in resolver.resolve(domain, rtype)]
-    except Exception:
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         return []
+
+
+def a_records(domain, resolver):
+    """The A records for a check that needs them, or [] after printing why not."""
+    try:
+        ips = resolve_ips(domain, resolver)
+    except Exception as e:
+        print(f"  {warn(f'A record lookup failed, not checked: {e}')}")
+        return []
+    if not ips:
+        print(f"  {info('No A records — nothing to check')}")
+    return ips
 
 
 def resolve_ns(domain, resolver):
-    """Return a list of nameserver hostnames for a domain, or [] on failure."""
+    """Nameservers of the zone named domain; [] when domain is not a zone.
+
+    The resolver follows a CNAME, so the NS of an alias are those of its
+    target's zone and say nothing about domain. A failed lookup raises.
+    """
     try:
-        return [str(r.target).rstrip(".") for r in resolver.resolve(domain, "NS")]
-    except Exception:
+        answers = resolver.resolve(domain, "NS")
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         return []
+    if answers.canonical_name != answers.qname:
+        return []
+    return [str(r.target).rstrip(".") for r in answers]
 
 
 def zone_of(domain, resolver):
-    """The zone domain sits in (cmu.edu for www.cmu.edu); domain itself on failure.
+    """The zone domain sits in (cmu.edu for www.cmu.edu). A failed lookup raises.
 
     NS, DS and DNSKEY exist only at the top of a zone, so a subdomain must be
     checked there.
     """
-    try:
-        return str(dns.resolver.zone_for_name(domain, resolver=resolver)).rstrip(".")
-    except Exception:
-        return domain
+    return str(dns.resolver.zone_for_name(domain, resolver=resolver)).rstrip(".")
 
 
 def is_spf(txt):
     """RFC 7208 §4.5: v=spf1 (any case) then a space or the end of the record."""
     return re.match(r"v=spf1(\s|$)", txt, re.IGNORECASE) is not None
+
+
+def is_dmarc(txt):
+    """RFC 7489 §6.3-6.4: v=DMARC1 first, in exactly that case; spaces may surround "="."""
+    return re.match(r"[vV]\s*=\s*DMARC1\s*(;|$)", txt) is not None
+
+
+def parse_tags(txt):
+    """"v=DMARC1; p = none" → {"v": "DMARC1", "p": "none"}; the first of a repeated tag wins."""
+    tags = {}
+    for part in txt.split(";"):
+        key, sep, val = part.partition("=")
+        if sep:
+            tags.setdefault(key.strip().lower(), val.strip())
+    return tags
 
 
 def reverse_ip(ip):
@@ -420,17 +461,17 @@ def do_whois(domain):
         except Exception:
             pass
 
-        print(f"  {C.DIM}Registrar   :{C.RESET}  {registrar}")
-        print(f"  {C.DIM}Created     :{C.RESET}  {created}")
-        print(f"  {C.DIM}Updated     :{C.RESET}  {updated}")
-        print(f"  {C.DIM}Expires     :{C.RESET}  {exp_color}{expires}{C.RESET}")
+        print(f"  {C.DIM}Registrar   :{C.RESET}  {printable(registrar)}")
+        print(f"  {C.DIM}Created     :{C.RESET}  {printable(created)}")
+        print(f"  {C.DIM}Updated     :{C.RESET}  {printable(updated)}")
+        print(f"  {C.DIM}Expires     :{C.RESET}  {exp_color}{printable(expires)}{C.RESET}")
         statuses = status if isinstance(status, list) else [status]
         for s in statuses[:3]:
-            print(f"  {C.DIM}Status      :{C.RESET}  {s}")
+            print(f"  {C.DIM}Status      :{C.RESET}  {printable(s)}")
         for ns in sorted(set(str(n).lower() for n in nameservers)):
-            print(f"  {C.DIM}Nameserver  :{C.RESET}  {ns}")
+            print(f"  {C.DIM}Nameserver  :{C.RESET}  {printable(ns)}")
     except Exception as e:
-        print(f"  {fail(f'WHOIS failed: {e}')}")
+        print(f"  {fail(f'WHOIS failed: {printable(e)}')}")
 
 
 # ── Mail audit: SPF / DKIM / DMARC ───────────────────────────────────────────
@@ -484,8 +525,7 @@ def dmarc_lookup(domain, resolver):
             answers = resolver.resolve(f"_dmarc.{name}", "TXT")
         except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
             return []
-        # RFC 7489 §6.6.3: only records starting with v=DMARC1 count.
-        return [t for t in (decode_txt(r) for r in answers) if t.lower().startswith("v=dmarc1")]
+        return [t for t in (decode_txt(r) for r in answers) if is_dmarc(t)]
 
     records = get(domain)
     if records:
@@ -500,12 +540,10 @@ def dmarc_lookup(domain, resolver):
 
 def dmarc_policy(txt, inherited=False):
     """(tag, policy) that applies: sp= when inherited by a subdomain, else p=."""
-    if inherited:
-        sp = re.search(r"\bsp=(\w+)", txt)
-        if sp:
-            return "sp", sp.group(1).lower()
-    p = re.search(r"\bp=([^;]+)", txt)
-    return "p", (p.group(1).strip().lower() if p else None)
+    tags = parse_tags(txt)
+    if inherited and tags.get("sp"):
+        return "sp", tags["sp"].lower()
+    return "p", (tags.get("p") or "").lower() or None
 
 
 def parse_dmarc(txt, inherited=False):
@@ -520,17 +558,16 @@ def parse_dmarc(txt, inherited=False):
     else:
         findings.append(("warn", f"Unknown or missing policy: {policy}"))
 
-    sp = re.search(r"\bsp=(\w+)", txt)
-    if sp:
-        findings.append(("info", f"Subdomain policy: sp={sp.group(1)}"))
+    tags = parse_tags(txt)
+    if tags.get("sp"):
+        findings.append(("info", f"Subdomain policy: sp={tags['sp']}"))
 
-    pct = re.search(r"\bpct=(\d+)", txt)
-    if pct and int(pct.group(1)) < 100:
-        findings.append(("warn", f"pct={pct.group(1)} — policy only applied to {pct.group(1)}% of mail"))
+    pct = tags.get("pct", "")
+    if re.fullmatch(r"[0-9]+", pct) and int(pct) < 100:
+        findings.append(("warn", f"pct={pct} — policy only applied to {pct}% of mail"))
 
-    rua = re.search(r"\brua=([^\s;]+)", txt)
-    if rua:
-        findings.append(("info", f"Aggregate reports → {rua.group(1)}"))
+    if tags.get("rua"):
+        findings.append(("info", f"Aggregate reports → {tags['rua']}"))
     else:
         findings.append(("warn", "No rua= tag — not receiving aggregate reports"))
     return findings
@@ -651,12 +688,7 @@ def classify_dkim_txt(txt):
     tags rather than substrings, so an unrelated record (a wildcard TXT, say)
     that happens to contain "p=" is not mistaken for a key.
     """
-    tags = {}
-    for part in txt.split(";"):
-        key, sep, val = part.partition("=")
-        if sep:
-            tags.setdefault(key.strip().lower(), val.strip())
-
+    tags = parse_tags(txt)
     version = tags.get("v")
     if version and version.upper() != "DKIM1":
         return None
@@ -963,9 +995,13 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
 def do_axfr(domain, resolver):
     """Try AXFR on every nameserver address; return the first zone transferred, or None."""
     print_section_header("ZONE TRANSFER (AXFR)", C.MAGENTA)
-    ns_list = resolve_ns(domain, resolver)
+    try:
+        ns_list = resolve_ns(domain, resolver)
+        zone = domain if ns_list else zone_of(domain, resolver)
+    except Exception as e:
+        print(f"  {warn(f'NS lookup failed, not tested: {e}')}")
+        return None
     if not ns_list:
-        zone = zone_of(domain, resolver)
         if zone != domain:
             # A transfer moves a whole zone; a name inside one has none of its own.
             print(f"  {info(f'{domain} is inside zone {zone} — run --axfr {zone} to test its transfer')}")
@@ -977,7 +1013,12 @@ def do_axfr(domain, resolver):
     any_success = False
     untested = 0
     for ns in ns_list:
-        ns_ips = resolve_ips(ns, resolver)
+        try:
+            ns_ips = resolve_ips(ns, resolver)
+        except Exception as e:
+            untested += 1
+            print(f"  {warn(f'{ns}: could not test — address lookup failed: {e}')}")
+            continue
         if not ns_ips:
             untested += 1
             print(f"  {warn(f'{ns}: could not test — no A record')}")
@@ -1193,8 +1234,8 @@ def do_ssl_check(domain, timeout=8):
         not_after  = cert.get("notAfter",  "")
         sans       = [v for t, v in cert.get("subjectAltName", []) if t == "DNS"]
 
-        cn       = subject.get("commonName", "—")
-        issuer_o = issuer.get("organizationName", issuer.get("commonName", "—"))
+        cn       = printable(subject.get("commonName", "—"))
+        issuer_o = printable(issuer.get("organizationName", issuer.get("commonName", "—")))
 
         # Parse expiry
         exp_color = C.GREEN
@@ -1218,7 +1259,7 @@ def do_ssl_check(domain, timeout=8):
         if days_left is not None:
             exp_str = f"{not_after}  ({days_left} days)"
         print(f"  {C.DIM}Expires     :{C.RESET}  {exp_color}{exp_str}{C.RESET}")
-        print(f"  {C.DIM}SANs        :{C.RESET}  {', '.join(sans[:10])}{'...' if len(sans) > 10 else ''}")
+        print(f"  {C.DIM}SANs        :{C.RESET}  {printable(', '.join(sans[:10]))}{'...' if len(sans) > 10 else ''}")
 
         if domain_match:
             print(f"  {ok(f'Certificate matches {domain}')}")
@@ -1287,10 +1328,7 @@ def do_rbl_check(domain, resolver):
     print_section_header("BLACKLIST / RBL CHECK", C.MAGENTA)
 
     # Collect IPs from A records
-    ips = resolve_ips(domain, resolver)
-    if not ips:
-        print(f"  {warn('No A records found — cannot check RBL')}")
-        return
+    ips = a_records(domain, resolver)
 
     for ip in ips:
         print(f"\n  {C.BOLD}IP: {ip}{C.RESET}")
@@ -1357,13 +1395,18 @@ def do_cdn_detect(domain, resolver):
     print_section_header("CDN / HOSTING DETECTION", C.MAGENTA)
 
     # Gather NS, A, CNAME values
-    field_map = {}
+    field_map, failed = {}, []
     for rtype in ("NS", "A", "CNAME"):
+        field_map[rtype.lower()] = []
         try:
             field_map[rtype.lower()] = [str(r).rstrip(".").lower()
                                         for r in resolver.resolve(domain, rtype)]
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+            pass
         except Exception:
-            field_map[rtype.lower()] = []
+            failed.append(rtype)
+    if failed:
+        print(f"  {warn('Lookup failed for ' + '/'.join(failed) + ' — result incomplete')}")
 
     detected = detect_cdn(field_map)
 
@@ -1404,8 +1447,12 @@ def do_mx_ports(domain, resolver):
     ports = [25, 465, 587]
     port_labels = {25: "SMTP", 465: "SMTPS", 587: "Submission"}
 
-    host_ip = {host: (resolve_ips(host, resolver) or [None])[0]
-               for _, host in mx_hosts if host}
+    host_ip = {}
+    for _, host in mx_hosts:
+        try:
+            host_ip[host] = (resolve_ips(host, resolver) or [None])[0] if host else None
+        except Exception:
+            host_ip[host] = None  # reported below as "could not resolve"
     # All hosts and ports at once: filtered ports each wait out the full timeout.
     with ThreadPoolExecutor(max_workers=20) as ex:
         jobs = {(ip, port): ex.submit(scan_port, ip, port, 5)
@@ -1435,14 +1482,21 @@ def do_mx_ports(domain, resolver):
 # ── Subdomain probe ───────────────────────────────────────────────────────────
 
 def probe_subdomain(sub, domain, resolver):
+    """(sub, fqdn, rtype, values); rtype is None for a missing name. Raises if
+    nothing was found and a lookup failed: the name may exist all the same."""
     fqdn = f"{sub}.{domain}"
+    error = None
     for rtype in ("A", "AAAA", "CNAME"):
         try:
             answers = resolver.resolve(fqdn, rtype)
             vals = [str(a) for a in answers]
             return sub, fqdn, rtype, vals
-        except Exception:
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
             pass
+        except Exception as e:
+            error = e
+    if error:
+        raise error
     return sub, fqdn, None, []
 
 
@@ -1450,15 +1504,23 @@ def do_subdomain_check(domain, resolver):
     print_section_header("SUBDOMAIN PROBE", C.MAGENTA)
 
     # A made-up name that resolves means a wildcard record answers for every name.
-    _, _, w_rtype, w_vals = probe_subdomain(f"nx-{secrets.token_hex(6)}", domain, resolver)
+    try:
+        _, _, w_rtype, w_vals = probe_subdomain(f"nx-{secrets.token_hex(6)}", domain, resolver)
+    except Exception:
+        w_rtype, w_vals = None, []
+        print(f"  {warn('Wildcard test failed — names below may only echo a wildcard record')}")
     wildcard = (w_rtype, sorted(w_vals)) if w_rtype else None
 
     subs = list(COMMON_SUBDOMAINS)
-    found, same = [], []
+    found, same, failed = [], [], []
     with ThreadPoolExecutor(max_workers=30) as ex:
         futures = {ex.submit(probe_subdomain, sub, domain, resolver): sub for sub in subs}
         for fut in as_completed(futures):
-            sub, fqdn, rtype, vals = fut.result()
+            try:
+                sub, fqdn, rtype, vals = fut.result()
+            except Exception:
+                failed.append(futures[fut])
+                continue
             if rtype and (rtype, sorted(vals)) == wildcard:
                 same.append(sub)
             elif rtype:
@@ -1475,8 +1537,12 @@ def do_subdomain_check(domain, resolver):
             print(f"  {C.DIM}  Same answer as the wildcard (may still be real): "
                   f"{', '.join(sorted(same))}{C.RESET}")
 
+    if failed:
+        print(f"  {warn(f'Lookup failed for {len(failed)} of {len(subs)} names, they may exist: ')}"
+              f"{', '.join(sorted(failed)[:10])}{'...' if len(failed) > 10 else ''}")
     if not found:
-        print(f"  {info('No common subdomains found')}")
+        if len(failed) < len(subs):
+            print(f"  {info('No common subdomains found')}")
         return
 
     found.sort(key=lambda x: x[0])
@@ -1696,7 +1762,12 @@ def autoconfig_summary(fqdn, mail_domain, timeout=8):
 
 def apex_context(domain, resolver, timeout=8):
     """What the subdomains are compared against: the apex's IPs and cert org."""
-    ips = resolve_ips(domain, resolver) + resolve_ips(domain, resolver, "AAAA")
+    ips = []
+    for rtype in ("A", "AAAA"):
+        try:
+            ips += resolve_ips(domain, resolver, rtype)
+        except Exception as e:
+            print(f"  {warn(f'{rtype} lookup for {domain} failed, so names on its network may read UNVERIFIED: {e}')}")
     try:
         org = cert_org(ssl_get_cert(domain, timeout, verify=False)[0])
     except Exception:
@@ -1744,15 +1815,17 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
 def judge_host(fqdn, records, apex, resolver, timeout=8):
     domain = apex["domain"]
     cnames = records.get("CNAME", [])
-    ips, nxdomain = [], False
+    ips, nxdomain, error = [], False, None
     for rtype in ("A", "AAAA"):
         try:
             ips += [str(r) for r in resolver.resolve(fqdn, rtype)]
         except dns.resolver.NXDOMAIN:
             nxdomain = True
             break
-        except Exception:
+        except dns.resolver.NoAnswer:
             pass
+        except Exception as e:
+            error = e
 
     # The domain this name serves: eu.example.com for autodiscover.eu.example.com.
     # It can be set up in Microsoft 365 or a mail client without the apex.
@@ -1768,6 +1841,9 @@ def judge_host(fqdn, records, apex, resolver, timeout=8):
             # Only the zone's owner can create the missing name, so no takeover.
             return "DEAD", f"CNAME → {cnames[0]} does not exist in this zone; remove or fix the record"
         return "DANGLING", f"CNAME → {cnames[0]} does not resolve (takeover risk)"
+    if not ips and error:
+        # Not DEAD: a timeout must not get a live record deleted.
+        return "UNVERIFIED", f"address lookup failed, try again: {error}"
     if not ips:
         return "DEAD", "no A/AAAA address" + (f" (CNAME → {cnames[0]})" if cnames else "")
     private = [ip for ip in ips if not ipaddress.ip_address(ip).is_global]
@@ -1934,8 +2010,15 @@ def get_resolver_list(domain, resolver):
     resolvers = list(PROPAGATION_RESOLVERS)
     used = {label for label, _ in resolvers}
     # A subdomain has no NS of its own: its zone's servers answer for it.
-    for ns_host in resolve_ns(domain, resolver) or resolve_ns(zone_of(domain, resolver), resolver):
-        ns_ips = resolve_ips(ns_host, resolver)
+    try:
+        ns_hosts = resolve_ns(domain, resolver) or resolve_ns(zone_of(domain, resolver), resolver)
+    except Exception:
+        ns_hosts = []  # the callers say when no authoritative server is listed
+    for ns_host in ns_hosts:
+        try:
+            ns_ips = resolve_ips(ns_host, resolver)
+        except Exception:
+            continue
         if not ns_ips:
             continue
         ns_ip = ns_ips[0]
@@ -1979,6 +2062,8 @@ def do_dns_timing(domain, resolver, timeout=5.0):
     print_section_header("DNS TIMING", C.MAGENTA)
 
     resolvers = get_resolver_list(domain, resolver)
+    if len(resolvers) == len(PROPAGATION_RESOLVERS):
+        print(f"  {warn('No authoritative nameserver found — public resolvers only')}")
 
     results = {}
     with ThreadPoolExecutor(max_workers=len(resolvers)) as ex:
@@ -2025,6 +2110,8 @@ def do_propagation(domain, types, resolver, timeout=5.0):
     print_section_header("PROPAGATION CHECK", C.MAGENTA)
 
     resolvers = get_resolver_list(domain, resolver)
+    if len(resolvers) == len(PROPAGATION_RESOLVERS):
+        print(f"  {warn('No authoritative nameserver found — public resolvers only')}")
 
     check_types = types if types != ALL_TYPES else ["A", "AAAA", "MX", "NS"]
 
@@ -2109,7 +2196,7 @@ def do_mail_headers(raw_headers=None, resolver=None):
         print(f"  {fail('No headers provided')}")
         return
 
-    lines = unfold_headers(raw_headers)
+    lines = [printable(l) for l in unfold_headers(raw_headers)]
 
     # ── Authentication-Results ──
     auth_blocks = [l for l in lines
@@ -2332,7 +2419,7 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
     if a_data.get("status") == "ok" and a_data.get("records"):
         row["a"] = a_data["records"][0][1]  # first IP
     else:
-        row["a"] = "—"
+        row["a"] = "ERR" if a_data.get("status") == "error" else "—"
 
     # SSL expiry
     try:
@@ -2380,7 +2467,9 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
 
     # RBL — quick check on first A IP
     a_ip = row["a"]
-    if a_ip and a_ip != "—":
+    if a_ip == "ERR":
+        row["rbl"] = "?"
+    elif a_ip != "—":
         rev = reverse_ip(a_ip)
         row["rbl"] = rbl_verdict(
             [rbl_check_one(rev, rbl, resolver) for rbl in RBL_LISTS])
@@ -2455,7 +2544,10 @@ def do_dnssec(domain, resolver, ad_server=None):
 
     # DS and DNSKEY exist only at the top of a zone, never at www.example.com.
     cd = dnssec_resolver(ns, timeout)
-    zone = zone_of(domain, cd)
+    try:
+        zone = zone_of(domain, cd)
+    except Exception:
+        zone = domain
     if zone != domain:
         print(f"  {C.DIM}  {domain} is inside zone {zone} — checking the zone's keys{C.RESET}")
 
@@ -2524,6 +2616,11 @@ def do_dnssec(domain, resolver, ad_server=None):
                       f"alg={sig.algorithm}  expires {expires}{C.RESET}")
     if resp.flags & dns.flags.AD:
         print(f"  {ok(f'AD (Authenticated Data) flag set — chain of trust validated by {ns}')}")
+    elif any(rrset.rdtype == dns.rdatatype.CNAME for rrset in resp.answer):
+        # AD covers the whole chain, so one unsigned zone along it clears the flag.
+        target = str(resp.resolve_chaining().canonical_name).rstrip(".")
+        print(f"  {warn(f'{zone} is signed, but {domain} is an alias for {target}, so the answer as a whole is not validated')}")
+        print(f"  {C.DIM}  Usually the alias leads into a zone that is not signed{C.RESET}")
     else:
         print(f"  {warn(f'AD flag not set — {ns} may not validate DNSSEC')}")
 
@@ -2564,10 +2661,7 @@ def scan_port(ip, port, timeout=2):
 def do_port_scan(domain, resolver, timeout=2):
     print_section_header("PORT SCAN", C.MAGENTA)
 
-    ips = resolve_ips(domain, resolver)
-    if not ips:
-        print(f"  {fail('Could not resolve A records')}")
-        return
+    ips = a_records(domain, resolver)
 
     for ip in ips:
         print(f"\n  {C.BOLD}IP: {ip}{C.RESET}")
@@ -2596,6 +2690,7 @@ def do_port_scan(domain, resolver, timeout=2):
 
 def cert_cn(dn):
     """CN from an openssl subject/issuer line ("C=BE, O=X, CN=Y" or "/C=BE/CN=Y")."""
+    dn = printable(dn)
     m = re.search(r"CN\s*=\s*([^,/]+)", dn)
     return m.group(1).strip() if m else dn.strip()
 
@@ -2657,10 +2752,7 @@ def do_cert_chain(domain, timeout=8):
 def do_rdns(domain, resolver):
     print_section_header("REVERSE DNS CONSISTENCY", C.MAGENTA)
 
-    ips = resolve_ips(domain, resolver)
-    if not ips:
-        print(f"  {fail('Could not resolve A records')}")
-        return
+    ips = a_records(domain, resolver)
 
     for ip in ips:
         print(f"\n  {C.BOLD}IP: {ip}{C.RESET}")
@@ -2724,7 +2816,7 @@ def find_caa(domain, resolver):
         owner = str(answers.canonical_name).rstrip(".")
         # A value that is not UTF-8 must not read as a failed lookup.
         return name, owner, [(r.flags, r.tag.decode(errors="replace").lower(),
-                              r.value.decode(errors="replace")) for r in answers]
+                              printable(r.value.decode(errors="replace"))) for r in answers]
     return None, None, []
 
 
@@ -2807,10 +2899,14 @@ def do_ipv6(domain, resolver):
                 mx6 = resolver.resolve(host, "AAAA")
                 ipv6s = [str(r) for r in mx6]
                 print(f"  {ok(f'[prio {prio}] {host} has AAAA: {ipv6s[0]}')}")
-            except Exception:
+            except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
                 print(f"  {warn(f'[prio {prio}] {host} — no AAAA record')}")
-    except Exception:
+            except Exception as e:
+                print(f"  {warn(f'[prio {prio}] {host} — AAAA lookup failed: {e}')}")
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         print(f"  {C.DIM}  No MX records to check{C.RESET}")
+    except Exception as e:
+        print(f"  {warn(f'MX lookup failed: {e}')}")
 
     # PTR for IPv6 IPs
     if aaaa_ips:
@@ -2822,8 +2918,10 @@ def do_ipv6(domain, resolver):
                 for ptr in ptr_answers:
                     ptr_name = str(ptr).rstrip(".")
                     print(f"  {ok(f'{ip} → {ptr_name}')}")
-            except Exception:
+            except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
                 print(f"  {warn(f'{ip} — no PTR record')}")
+            except Exception as e:
+                print(f"  {warn(f'{ip} — PTR lookup failed: {e}')}")
 
 
 
@@ -3249,10 +3347,16 @@ def build_parser():
 def to_ascii_domain(name):
     """Lowercase, drop the trailing dot, and turn í/ð/þ names into punycode
     (ísland.is → xn--sland-ysa.is), which HTTP, TLS and certificates expect.
-    Returns None for a name that cannot be encoded (empty label, too long).
+    Returns None for a name that cannot be encoded (empty label, too long),
+    for a URL, address with port or anything with a space in it, and for the
+    letters Python's 2003 rules turn into another domain's name (straße.de →
+    strasse.de): ß, final sigma and the two zero-width joiners.
     """
+    name = name.strip().lower().rstrip(".")
+    if re.search(r"[\s/:ß\u03c2\u200c\u200d]", name):
+        return None
     try:
-        return name.strip().lower().rstrip(".").encode("idna").decode("ascii")
+        return name.encode("idna").decode("ascii")
     except UnicodeError:
         return None
 
@@ -3265,6 +3369,12 @@ def load_domains_from_file(path):
         return [l for l in lines if l and not l.startswith("#")]
     except FileNotFoundError:
         print(f"{C.RED}Error: file not found: {path}{C.RESET}")
+        sys.exit(1)
+    except UnicodeDecodeError:
+        print(f"{C.RED}Error: {path} is not UTF-8 text — save it as UTF-8{C.RESET}")
+        sys.exit(1)
+    except OSError as e:
+        print(f"{C.RED}Error: cannot read {path}: {e.strerror}{C.RESET}")
         sys.exit(1)
 
 
@@ -3314,7 +3424,11 @@ def main():
 
     tee = None
     if args.output:
-        tee = Tee(args.output)
+        try:
+            tee = Tee(args.output)
+        except OSError as e:
+            print(f"{C.RED}Error: cannot write {args.output}: {e.strerror}{C.RESET}")
+            sys.exit(1)
         sys.stdout = tee
 
     domains = list(args.domains)
@@ -3325,7 +3439,9 @@ def main():
         # Quoted: an empty or whitespace-only entry printed as nothing at all,
         # so the warning named no name and read like a bug in the tool.
         shown = ', '.join(repr(d) for d in bad)
-        print(f"{C.YELLOW}Warning: invalid domain names skipped: {shown}{C.RESET}")
+        print(f"{C.YELLOW}Warning: invalid domain names skipped: {shown}{C.RESET}\n"
+              "Give a plain name like example.com, not a URL; write names with ß in their xn-- form.",
+              file=sys.stderr)
     # dict.fromkeys drops repeats (after lowercasing) and keeps the order.
     domains = list(dict.fromkeys(a for a in map(to_ascii_domain, domains) if a))
 
@@ -3339,7 +3455,7 @@ def main():
     types = [t.upper() for t in args.records]
     invalid = [t for t in types if t not in ALL_TYPES]
     if invalid:
-        print(f"{C.YELLOW}Warning: unknown record types ignored: {', '.join(invalid)}{C.RESET}")
+        print(f"{C.YELLOW}Warning: unknown record types ignored: {', '.join(invalid)}{C.RESET}", file=sys.stderr)
         types = [t for t in types if t in ALL_TYPES]
         # Querying nothing would print an empty report and still say "Done",
         # which reads exactly like a domain with no records at all.
@@ -3467,7 +3583,7 @@ def main():
     if tee:
         sys.stdout = tee.terminal
         tee.close()
-        print(f"{C.DIM}Output saved to: {args.output}{C.RESET}")
+        print(f"{C.DIM}Output saved to: {args.output}{C.RESET}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,14 @@ def keep_colors(test):
     test.addCleanup(lambda: [setattr(dl.C, k, v) for k, v in saved.items()])
 
 
+class FakeAnswer(list):
+    """A dnspython answer: the records, the name asked for and the name that had them."""
+
+    def __init__(self, records, name="example.test", owner=None):
+        super().__init__(records)
+        self.qname, self.canonical_name = name, owner or name
+
+
 class FakeTXT:
     """Stands in for dnspython's TXT rdata, which exposes .strings as bytes."""
 
@@ -810,7 +818,7 @@ class FakeHostResolver:
     def resolve(self, name, rtype):
         if rtype == "A" and name in self.answers:
             return self.answers[name]
-        raise FakeNXDOMAIN()
+        raise dl.dns.resolver.NXDOMAIN()
 
 
 class SubdomainWildcardTests(unittest.TestCase):
@@ -827,7 +835,7 @@ class SubdomainWildcardTests(unittest.TestCase):
                     return ["192.0.2.9"]
                 if rtype == "A":
                     return ["192.0.2.1"]
-                raise FakeNXDOMAIN()
+                raise dl.dns.resolver.NXDOMAIN()
         out = self.run_probe(Wild({}))
         self.assertIn("Wildcard", out)
         self.assertIn("api.example.test", out)
@@ -838,7 +846,7 @@ class SubdomainWildcardTests(unittest.TestCase):
             def resolve(self, name, rtype):
                 if rtype == "A":
                     return ["192.0.2.1"]
-                raise FakeNXDOMAIN()
+                raise dl.dns.resolver.NXDOMAIN()
         out = self.run_probe(Wild({}))
         self.assertIn(f"All {len(dl.COMMON_SUBDOMAINS)} probed names", out)
         self.assertNotIn("may still be real", out)
@@ -849,7 +857,7 @@ class SubdomainWildcardTests(unittest.TestCase):
             # only "www" differs.
             def resolve(self, name, rtype):
                 if rtype != "A":
-                    raise FakeNXDOMAIN()
+                    raise dl.dns.resolver.NXDOMAIN()
                 return ["192.0.2.2"] if name == "www.example.test" else ["192.0.2.1"]
         out = self.run_probe(Proxied({}))
         self.assertIn("may still be real", out)
@@ -1569,7 +1577,7 @@ class ResolverListCacheTests(unittest.TestCase):
             def resolve(inner, name, rtype):
                 calls.append((name, rtype))
                 if rtype == "NS":
-                    return [type("NS", (), {"target": "ns1.example.test."})()]
+                    return FakeAnswer([type("NS", (), {"target": "ns1.example.test."})()])
                 return ["192.0.2.53"]
 
         resolver = R()
@@ -2210,7 +2218,7 @@ class AuditFixTests(unittest.TestCase):
         """Only the zone apex example.test has NS records."""
         def resolve(self, name, rtype):
             if rtype == "NS" and name == "example.test":
-                return [mock.Mock(target="ns1.example.test.")]
+                return FakeAnswer([mock.Mock(target="ns1.example.test.")])
             if rtype == "A":
                 return ["192.0.2.53"]
             raise dl.dns.resolver.NoAnswer()
@@ -2250,6 +2258,209 @@ class AuditFixTests(unittest.TestCase):
             self.assertEqual(dl.load_domains_from_file(f.name), ["ísland.is"])
         self.assertEqual(opened.call_args.kwargs.get("encoding"), "utf-8")
 
+
+class DmarcGrammarTests(unittest.TestCase):
+    """RFC 7489 §6.4: the version has an exact case, spaces may surround "="."""
+
+    def test_version_must_be_in_exact_case(self):
+        self.assertFalse(dl.is_dmarc("v=dmarc1; p=reject"))
+        self.assertFalse(dl.is_dmarc("v=DMARC12; p=reject"))
+        self.assertTrue(dl.is_dmarc("v=DMARC1; p=reject"))
+        self.assertTrue(dl.is_dmarc("v = DMARC1 ; p=reject"))
+
+    def test_spaces_around_equals_are_allowed_in_tags(self):
+        txt = "v=DMARC1; p = reject; sp = none; pct = 50; rua = mailto:a@b.test"
+        self.assertEqual(dl.dmarc_policy(txt), ("p", "reject"))
+        self.assertEqual(dl.dmarc_policy(txt, inherited=True), ("sp", "none"))
+        msgs = " ".join(m for _, m in dl.parse_dmarc(txt))
+        self.assertIn("50% of mail", msgs)
+        self.assertIn("mailto:a@b.test", msgs)
+
+
+class ControlCharacterTests(unittest.TestCase):
+    """Text from strangers must not reach the terminal with escape codes in it."""
+    EVIL = "a\x1b[2Jb\nc\x9bd"
+
+    def test_txt_and_caa(self):
+        self.assertEqual(dl.decode_txt(FakeTXT(self.EVIL)), "a\ufffd[2Jb\ufffdc\ufffdd")
+        caa = mock.Mock(flags=0, tag=b"issue", value=b"x\x1b[2J")
+        self.assertNotIn("\x1b", dl.format_record("CAA", caa))
+        self.assertNotIn("\x1b", dl.structure_record("CAA", caa)["value"])
+
+    def test_ordinary_text_is_untouched(self):
+        self.assertEqual(dl.printable("ísland\tß 中国"), "ísland\tß 中国")
+
+    def shown(self, fn, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fn(*args)
+        return out.getvalue()
+
+    def test_certificate_fields(self):
+        cert = {"subject": ((("commonName", self.EVIL),),), "issuer": ((("commonName", self.EVIL),),),
+                "subjectAltName": (("DNS", self.EVIL),)}
+        with mock.patch.object(dl, "ssl_get_cert", return_value=(cert, "TLSv1.3")):
+            out = self.shown(dl.do_ssl_check, "example.test")
+        self.assertNotIn("\x1b[2J", out)
+        self.assertIn("\ufffd[2J", out)
+
+    def test_mail_headers(self):
+        out = self.shown(dl.do_mail_headers, "Subject: hi\x1b[2J\n")
+        self.assertNotIn("\x1b[2J", out)
+        self.assertIn("hi\ufffd[2J", out)
+
+    def test_whois(self):
+        w = mock.Mock(registrar=self.EVIL, status=self.EVIL, name_servers=[self.EVIL],
+                      creation_date=self.EVIL, updated_date=None, expiration_date=None)
+        with mock.patch.object(dl, "WHOIS_AVAILABLE", True), \
+             mock.patch.object(dl, "pywhois", mock.Mock(whois=lambda d: w), create=True):
+            out = self.shown(dl.do_whois, "example.test")
+        self.assertNotIn("\x1b[2J", out)
+        self.assertIn("\ufffd[2J", out)
+
+
+class InputAndOutputTests(unittest.TestCase):
+    def run_main(self, *argv):
+        keep_colors(self)
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch("sys.argv", ["dns_lookup.py", *argv]), \
+             mock.patch.object(dl, "load_config", return_value=configparser.ConfigParser()), \
+             mock.patch.object(dl, "query_domain", return_value={"A": {"status": "noanswer"}}), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                dl.main()
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_json_stays_json_with_warnings_and_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "o.json")
+            _, out, err = self.run_main("example.test", "a..b", "-r", "A", "ZZZ",
+                                        "--json", "--output", path)
+            self.assertEqual(list(json.loads(out)), ["example.test"])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(list(json.load(f)), ["example.test"])
+        for text in ("'a..b'", "ZZZ", "Output saved to"):
+            self.assertIn(text, err)
+
+    def test_unusable_files_are_one_line_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            latin1 = os.path.join(d, "latin1.txt")
+            with open(latin1, "wb") as f:
+                f.write(b"\xedsland.is\n")
+            for argv, text in ((("-f", latin1), "not UTF-8"), (("-f", d), "cannot read"),
+                               (("example.test", "--output", os.path.join(d, "no", "x")), "cannot write")):
+                code, out, _ = self.run_main(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn(text, out)
+
+    def test_urls_ports_and_spaces_are_not_domains(self):
+        for name in ("https://example.com/", "example.com/x", "example.com:443", "a b.com"):
+            self.assertIsNone(dl.to_ascii_domain(name), name)
+        self.assertEqual(dl.to_ascii_domain(" _dmarc.Example.com. "), "_dmarc.example.com")
+
+    def test_letters_that_would_name_another_domain_are_refused(self):
+        self.assertIsNone(dl.to_ascii_domain("straße.de"))
+        self.assertIsNone(dl.to_ascii_domain("STRAẞE.de"))
+        self.assertEqual(dl.to_ascii_domain("xn--strae-oqa.de"), "xn--strae-oqa.de")
+
+
+class FailedLookupTests(unittest.TestCase):
+    """A timeout says nothing about a record, so it must never read as "none"."""
+
+    class Down:
+        lifetime = 1
+
+        def resolve(self, name, rtype, *args, **kwargs):
+            raise dl.dns.resolver.LifetimeTimeout(timeout=1, errors=[])
+
+    class Empty:
+        def resolve(self, name, rtype):
+            raise dl.dns.resolver.NoAnswer()
+
+    def shown(self, fn, resolver=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fn("example.test", resolver or self.Down())
+        return out.getvalue()
+
+    def test_checks_say_the_lookup_failed(self):
+        for fn in (dl.do_axfr, dl.do_rbl_check, dl.do_port_scan, dl.do_rdns,
+                   dl.do_cdn_detect, dl.do_subdomain_check, dl.do_ipv6):
+            with self.subTest(fn.__name__):
+                out = self.shown(fn)
+                self.assertRegex(out, "(?i)lookup failed")
+                for wrong in ("No A records", "No NS records", "No common subdomains", "No MX records"):
+                    self.assertNotIn(wrong, out)
+
+    def test_really_missing_records_are_still_missing(self):
+        for fn, text in ((dl.do_rbl_check, "No A records"), (dl.do_subdomain_check, "No common subdomains"),
+                         (dl.do_ipv6, "No MX records")):
+            with self.subTest(fn.__name__):
+                out = self.shown(fn, self.Empty())
+                self.assertIn(text, out)
+                self.assertNotIn("ookup failed", out)
+
+    def test_verify_does_not_call_a_live_name_dead(self):
+        apex = {"domain": "example.test", "ips": set(), "org": None}
+        records = {"A": ["8.8.4.4"]}
+        verdict, detail = dl.judge_host("shop.example.test", records, apex, self.Down())
+        self.assertEqual(verdict, "UNVERIFIED")
+        self.assertIn("lookup failed", detail)
+        self.assertEqual(dl.judge_host("shop.example.test", records, apex, self.Empty())[0], "DEAD")
+
+    def test_dmarc_is_unknown_when_the_zone_lookup_fails(self):
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", side_effect=dl.dns.exception.Timeout()), \
+             self.assertRaises(dl.dns.exception.Timeout):
+            dl.dmarc_lookup("mail.example.test", self.Empty())
+
+    def test_propagation_says_when_no_authoritative_server_was_found(self):
+        dl.get_resolver_list.cache_clear()
+        self.addCleanup(dl.get_resolver_list.cache_clear)
+        with mock.patch.object(dl, "propagation_query", side_effect=lambda l, *a: (l, [], "TIMEOUT")):
+            out = self.shown(lambda d, r: dl.do_propagation(d, ["A"], r))
+        self.assertIn("public resolvers only", out)
+
+    def test_summary_shows_err(self):
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=OSError), \
+             mock.patch.object(dl, "http_check_one", side_effect=OSError):
+            row = dl.collect_summary_row("example.test", {}, self.Down(), 1)
+        self.assertEqual((row["a"], row["rbl"]), ("ERR", "?"))
+
+
+class AliasTests(unittest.TestCase):
+    """A CNAME's target answers for itself, not for the alias."""
+
+    def test_axfr_on_an_alias_points_to_its_own_zone(self):
+        class R:
+            def resolve(self, name, rtype):
+                return FakeAnswer([mock.Mock(target="ns1.host.test.")],
+                                  name="www.example.test", owner="host.test")
+        out = io.StringIO()
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."), \
+             mock.patch.object(dl.dns.query, "xfr", side_effect=ConnectionResetError), \
+             contextlib.redirect_stdout(out):
+            self.assertIsNone(dl.do_axfr("www.example.test", R()))
+        self.assertIn("run --axfr example.test", out.getvalue())
+        self.assertNotIn("good", out.getvalue())
+
+    def test_dnssec_does_not_blame_the_resolver_for_an_alias(self):
+        def query(name, ns, timeout, cd=False):
+            resp = dl.dns.message.make_response(dl.dns.message.make_query(name, "A"))
+            resp.answer.append(dl.dns.rrset.from_text(name + ".", 300, "IN", "CNAME", "cdn.host.test."))
+            resp.answer.append(dl.dns.rrset.from_text("cdn.host.test.", 300, "IN", "A", "8.8.4.4"))
+            return dl.dns.message.from_wire(resp.to_wire())  # indexed, like a real reply
+        key = mock.Mock(key_tag=1, algorithm=13, digest_type=2, flags=257)
+        out = io.StringIO()
+        with mock.patch.object(dl, "dnssec_query", side_effect=query), \
+             mock.patch.object(dl, "dnssec_resolver", return_value=mock.Mock(resolve=lambda n, t: [key])), \
+             mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."), \
+             contextlib.redirect_stdout(out):
+            dl.do_dnssec("www.example.test", mock.Mock(lifetime=1, nameservers=["10.0.0.1"]))
+        self.assertIn("alias for cdn.host.test", out.getvalue())
+        self.assertNotIn("may not validate", out.getvalue())
 
 
 class PrivateNameserverTests(unittest.TestCase):
