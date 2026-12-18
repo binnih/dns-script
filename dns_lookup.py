@@ -2066,7 +2066,7 @@ def load_zone_file(path, domain):
     domain, so a file for the wrong domain is never verified.
     """
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:  # Notepad may add a BOM
             text = f.read()
     except (OSError, UnicodeDecodeError) as e:
         raise ValueError(f"cannot read zone file {path}: {e}")
@@ -3507,7 +3507,7 @@ def to_ascii_domain(name):
 
 def load_domains_from_file(path):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:  # Notepad may add a BOM
             # Strip first: a comment line may be indented.
             lines = [l.strip() for l in f]
         return [l for l in lines if l and not l.startswith("#")]
@@ -3548,9 +3548,10 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    # Mail headers piped in: UTF-8 too, and an odd byte must not stop the report.
+    # Mail headers piped in: UTF-8 too, with or without a BOM, and an odd byte
+    # must not stop the report.
     if hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdin.reconfigure(encoding="utf-8-sig", errors="replace")
     parser = build_parser()
     args = parser.parse_args()
 

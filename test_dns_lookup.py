@@ -2288,7 +2288,7 @@ class AuditFixTests(unittest.TestCase):
         # Windows would otherwise read it in its own code page and mangle "í".
         with mock.patch("builtins.open", wraps=open) as opened:
             self.assertEqual(dl.load_domains_from_file(f.name), ["ísland.is"])
-        self.assertEqual(opened.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(opened.call_args.kwargs.get("encoding"), "utf-8-sig")
 
 
 class DmarcGrammarTests(unittest.TestCase):
@@ -2744,6 +2744,24 @@ class ThirdAuditTests(unittest.TestCase):
                               env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("Íslenska \ufffd", done.stdout.decode())
+
+    def test_a_byte_order_mark_does_not_spoil_the_first_line(self):
+        import subprocess
+        import sys
+        bom = b"\xef\xbb\xbf"
+        done = subprocess.run([sys.executable, "dns_lookup.py", "--mail-headers"],
+                              input=bom + b"Authentication-Results: mx.test; spf=fail\n", capture_output=True,
+                              cwd=os.path.dirname(os.path.abspath(__file__)), timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertRegex(done.stdout.decode(), r"SPF\s+fail")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "file")
+            with open(path, "wb") as f:
+                f.write(bom + b"# my list\nexample.com\n")
+            self.assertEqual(dl.load_domains_from_file(path), ["example.com"])
+            with open(path, "wb") as f:
+                f.write(bom + b"; <<>> DiG 9.18 <<>> axfr\nwww.example.com. 300 IN A 192.0.2.1\n")
+            self.assertEqual([str(n) for n in dl.load_zone_file(path, "example.com").nodes], ["www"])
 
     def test_redirected_output_is_utf8(self):
         raw = io.BytesIO()

@@ -22,7 +22,8 @@ HEADERS = ("Received: from mx.example.net (mx.example.net [8.8.4.4]) by mx.examp
 CHECKS = [
     (["example.com"], ["IPv4 address", "v=spf1 -all"], None),
     (["example.com", "-r", "A", "--json"], ['"ttl"'], None),
-    (["--compare", "example.com", "example.org", "-r", "A", "MX"], ["identical"], None),
+    (["--compare", "example.com", "example.org", "-r", "A", "MX"],
+     ["Differences in: A", "1 type(s) identical"], None),
     (["example.com", "-r", "A", "--whois"], ["Registrar", "Expires"], None),
     (["example.com", "-r", "A", "--mail-audit"], ["hard fail", "p=reject"], None),
     (["example.com", "-r", "A", "--http"], ["final=200"], None),
