@@ -1459,7 +1459,7 @@ class RecordTypeFilterTests(unittest.TestCase):
     def run_cli(self, *args):
         import subprocess
         import sys
-        return subprocess.run([sys.executable, "dns_lookup.py", *args],
+        return subprocess.run([sys.executable, "dns_lookup.py", *args], encoding="utf-8",
                               capture_output=True, text=True,
                               cwd=os.path.dirname(os.path.abspath(__file__)),
                               timeout=30)
@@ -1627,7 +1627,7 @@ class TestSuiteIntegrityTests(unittest.TestCase):
         unittest.main() exits where it is called, so anything defined below it
         never loads — and the shortened run still prints OK.
         """
-        with open(os.path.abspath(__file__)) as f:
+        with open(os.path.abspath(__file__), encoding="utf-8") as f:
             lines = f.read().splitlines()
         # Only column 0 counts, so the strings inside this test do not match.
         entry = [i for i, l in enumerate(lines) if l.startswith("if __name__")]
@@ -2725,6 +2725,14 @@ class ThirdAuditTests(unittest.TestCase):
     def test_email_addresses_and_lists_are_not_domains(self):
         for name in ("info@example.com", "a.com,b.com", "example.com?x"):
             self.assertIsNone(dl.to_ascii_domain(name), name)
+
+    def test_config_is_read_as_utf8(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "conf")
+            with open(path, "wb") as f:
+                f.write("\ufeff[subdomains]\nextra_subs = verðskrá\n".encode())
+            with mock.patch.object(dl, "CONFIG_PATH", path):
+                self.assertEqual(dl.load_config()["subdomains"]["extra_subs"], "verðskrá")
 
     def test_redirected_output_is_utf8(self):
         raw = io.BytesIO()

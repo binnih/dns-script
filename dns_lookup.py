@@ -3087,7 +3087,7 @@ extra_subs =
 def load_config():
     cfg = configparser.ConfigParser()
     if os.path.exists(CONFIG_PATH):
-        cfg.read(CONFIG_PATH)
+        cfg.read(CONFIG_PATH, encoding="utf-8-sig")  # Windows would guess cp1252; Notepad may add a BOM
     return cfg
 
 
@@ -3545,8 +3545,9 @@ class Tee:
 def main():
     # Windows writes redirected output as cp1252, which has no box characters.
     # StringIO (the tests) has no reconfigure.
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args()
 

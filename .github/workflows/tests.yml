@@ -7,15 +7,19 @@ on:
 
 jobs:
   unittest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         # Oldest version still getting security fixes, the common middle, and
         # current. 3.9 is end of life and setup-python ships no build of it for
         # ubuntu-latest (now 26.04), which is what failed the first run.
         # The suite fakes every DNS and network call, so no egress is needed.
         python-version: ["3.11", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.14"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,3 +27,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -v
+      # Windows sends redirected output as cp1252, which cannot hold the box
+      # characters. A failed lookup prints them too, so this needs no egress.
+      - name: Output to a file is UTF-8
+        shell: bash
+        run: |
+          python dns_lookup.py example.com -r A > out.txt
+          python -c "t = open('out.txt', encoding='utf-8').read(); print(ascii(t)); assert '\u250c' in t and 'Done.' in t"
