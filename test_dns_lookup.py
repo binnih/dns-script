@@ -2966,7 +2966,8 @@ class SixthAuditTests(unittest.TestCase):
              self.assertRaises(SystemExit) as stop:
             runpy.run_path(dl.__file__, run_name="__main__")
         self.assertEqual(stop.exception.code, 130)
-        self.assertEqual(err.getvalue(), "\nStopped.\n")
+        # Not equal: Python may add a clean-up warning left by an earlier test.
+        self.assertTrue(err.getvalue().endswith("\nStopped.\n"), err.getvalue())
 
 
 if __name__ == "__main__":
