@@ -984,7 +984,8 @@ class WatchTimeoutTests(unittest.TestCase):
         args = argparse.Namespace(hide_empty=False)
         with mock.patch.object(dl, "query_domain", side_effect=lambda *a: next(polls)), \
              mock.patch.object(dl.time, "sleep", side_effect=sleep), \
-             contextlib.redirect_stdout(out):
+             contextlib.redirect_stdout(out), \
+             self.assertRaises(KeyboardInterrupt):  # the fast exit is at the end of the script
             dl.do_watch(["example.test"], ["A"], None, 1, args)
         self.assertEqual(out.getvalue().count("No changes"), 2)
 
@@ -2746,7 +2747,8 @@ class ThirdAuditTests(unittest.TestCase):
         polls = iter([{"A": {"status": "error", "msg": "x"}}, ok("192.0.2.1"), ok("192.0.2.2")])
         with mock.patch.object(dl, "query_domain", side_effect=lambda *a: next(polls)), \
              mock.patch.object(dl.time, "sleep", side_effect=[None, None, KeyboardInterrupt()]):
-            out = self.shown(dl.do_watch, ["example.test"], ["A"], None, 1, argparse.Namespace(hide_empty=False))
+            out = self.shown(self.assertRaises, KeyboardInterrupt, dl.do_watch,
+                             ["example.test"], ["A"], None, 1, argparse.Namespace(hide_empty=False))
         self.assertEqual(out.count("A answers now: 192.0.2.1"), 1)
         self.assertNotIn("No changes", out)
         self.assertEqual(out.count("CHANGE DETECTED"), 1)

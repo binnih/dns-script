@@ -3252,45 +3252,41 @@ def do_watch(domains, types, resolver, interval, args):
     prev = {}
     first_run = True
 
-    try:
-        while True:
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if not first_run:
-                print(f"\n{C.DIM}── poll {ts} {'─' * 40}{C.RESET}")
+    while True:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not first_run:
+            print(f"\n{C.DIM}── poll {ts} {'─' * 40}{C.RESET}")
 
-            any_change = False
-            for domain in domains:
-                results = query_domain(domain, types, resolver)
-                # A failed query says nothing about the records: leave it out, so
-                # one timeout doesn't show as a change and back.
-                known = prev.get(domain, {})
-                flat  = {**known, **{t: v for t, v in flatten_results(results).items()
-                                     if results[t]["status"] != "error"}}
-                prev[domain] = flat
+        any_change = False
+        for domain in domains:
+            results = query_domain(domain, types, resolver)
+            # A failed query says nothing about the records: leave it out, so
+            # one timeout doesn't show as a change and back.
+            known = prev.get(domain, {})
+            flat  = {**known, **{t: v for t, v in flatten_results(results).items()
+                                 if results[t]["status"] != "error"}}
+            prev[domain] = flat
 
-                if first_run:
-                    print_domain_header(domain)
-                    display_results(domain, results, hide_empty=args.hide_empty)
-                else:
-                    # A type that failed until now: show it, but not as a change.
-                    for t in flat:
-                        if t not in known:
-                            print(f"  {C.GREEN}{domain}  {t} answers now: {', '.join(flat[t])}{C.RESET}")
-                            any_change = True
-                    added, removed = diff_results({**flat, **known}, flat)
-                    if added or removed:
-                        print(f"\n  {C.BOLD}{C.WHITE}{domain}{C.RESET}")
-                        print_diff(added, removed)
+            if first_run:
+                print_domain_header(domain)
+                display_results(domain, results, hide_empty=args.hide_empty)
+            else:
+                # A type that failed until now: show it, but not as a change.
+                for t in flat:
+                    if t not in known:
+                        print(f"  {C.GREEN}{domain}  {t} answers now: {', '.join(flat[t])}{C.RESET}")
                         any_change = True
+                added, removed = diff_results({**flat, **known}, flat)
+                if added or removed:
+                    print(f"\n  {C.BOLD}{C.WHITE}{domain}{C.RESET}")
+                    print_diff(added, removed)
+                    any_change = True
 
-            if not first_run and not any_change:
-                print(f"  {C.DIM}No changes{C.RESET}")
+        if not first_run and not any_change:
+            print(f"  {C.DIM}No changes{C.RESET}")
 
-            first_run = False
-            time.sleep(interval)
-
-    except KeyboardInterrupt:
-        print(f"\n{C.DIM}Watch stopped.{C.RESET}\n")
+        first_run = False
+        time.sleep(interval)
 
 
 # ── Comparison mode ───────────────────────────────────────────────────────────
@@ -3726,11 +3722,7 @@ def main():
 
     # ── Watch mode ──
     if run_watch:
-        do_watch(domains, types, resolver, run_watch, args)
-        if tee:
-            sys.stdout = tee.terminal
-            tee.close()
-        sys.exit(0)
+        do_watch(domains, types, resolver, run_watch, args)  # ends with Ctrl+C
 
     # ── Compare mode ──
     if run_compare:
