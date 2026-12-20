@@ -2939,6 +2939,35 @@ class SixthAuditTests(unittest.TestCase):
             self.assertEqual((code, chain), (None, [("http://a.test", 302)]))
             self.assertIn("not followed", err)
 
+    def test_header_results_need_no_space_after_them(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dl.do_mail_headers("Authentication-Results: mx.test;spf=pass;dkim=pass header.d=a.test;"
+                               "dmarc=pass(p=reject)\n")
+        self.assertRegex(out.getvalue(), r"SPF     pass\W")
+        self.assertNotIn("pass;", out.getvalue())
+        self.assertNotIn("pass(", out.getvalue())
+
+    def test_google_cloud_is_known_by_reverse_dns(self):
+        self.assertEqual(dl.detect_cdn({"a": ["34.149.46.130"],
+                                        "ptr": ["130.46.149.34.bc.googleusercontent.com."]}), {"Google Cloud"})
+
+    def test_a_dkim_record_without_a_key_tag_is_not_called_revoked(self):
+        broken = ("s1", "v=DKIM1", "malformed")
+        self.assertEqual(dl.dkim_verdict([broken], None, None), "malformed")
+        self.assertEqual(dl.dkim_verdict([broken, ("s2", "p=", "revoked")], None, None), "revoked")
+
+    def test_ctrl_c_is_one_line_not_a_traceback(self):
+        import runpy
+        err = io.StringIO()
+        with mock.patch("sys.argv", ["dns_lookup.py", "example.test"]), \
+             mock.patch.object(dl.dns.resolver, "Resolver", side_effect=KeyboardInterrupt), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+             self.assertRaises(SystemExit) as stop:
+            runpy.run_path(dl.__file__, run_name="__main__")
+        self.assertEqual(stop.exception.code, 130)
+        self.assertEqual(err.getvalue(), "\nStopped.\n")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

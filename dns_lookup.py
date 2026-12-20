@@ -150,6 +150,7 @@ CDN_SIGNATURES = [
     ("Akamai",          "ptr",   r"\.akamaitechnologies\.com$"),
     ("Google Cloud",    "ns",    r"\.googledomains\.com$"),
     ("Google Cloud",    "a",     r"^(34\.49\.|34\.50\.|34\.8[0-9]\.|34\.9[0-9]\.|34\.1[0-1][0-9]\.|34\.12[0-7]\.)"),
+    ("Google Cloud",    "ptr",   r"\.bc\.googleusercontent\.com$"),
     ("Vercel",          "cname", r"\.(vercel\.app|vercel-dns(-\d+)?\.com)$"),
     # Registered to Vercel (whois, 2026-12-18); it publishes no list.
     ("Vercel",          "a",     networks("76.76.21.0/24 66.33.60.0/24 64.239.109.0/24 64.239.123.0/24")),
@@ -1583,10 +1584,6 @@ def do_mx_ports(domain, resolver):
         print(f"  {fail(f'Could not get MX records: {e}')}")
         return
 
-    if not mx_hosts:
-        print(f"  {fail('No MX records found')}")
-        return
-
     ports = [25, 465, 587]
     port_labels = {25: "SMTP", 465: "SMTPS", 587: "Submission"}
 
@@ -2382,9 +2379,9 @@ def do_mail_headers(raw_headers=None, resolver=None):
         print(f"\n  {C.BOLD}Authentication-Results{C.RESET}")
         for block in auth_blocks:
             # SPF
-            spf = re.search(r"spf=(\S+)", block, re.IGNORECASE)
+            spf = re.search(r"\bspf=(\w+)", block, re.IGNORECASE)
             if spf:
-                r = spf.group(1).lower().rstrip(";")
+                r = spf.group(1).lower()
                 col = C.GREEN if r == "pass" else (C.YELLOW if r in ("neutral", "softfail") else C.RED)
                 print(f"  {col}SPF     {r}{C.RESET}")
 
@@ -2403,9 +2400,9 @@ def do_mail_headers(raw_headers=None, resolver=None):
                 print(f"  {col}DKIM    {r}  (d={signer}){C.RESET}")
 
             # DMARC
-            dmarc = re.search(r"dmarc=(\S+)", block, re.IGNORECASE)
+            dmarc = re.search(r"\bdmarc=(\w+)", block, re.IGNORECASE)
             if dmarc:
-                r = dmarc.group(1).lower().rstrip(";")
+                r = dmarc.group(1).lower()
                 col = C.GREEN if r == "pass" else C.RED
                 print(f"  {col}DMARC   {r}{C.RESET}")
     else:
@@ -2542,7 +2539,7 @@ def print_summary_table(summary_rows):
         dmarc_color = (C.RED    if dmarc_base in ("none","missing","invalid","found","—")
                        else C.YELLOW if dmarc_base in ("quarantine", "ERR") else C.GREEN)
         dkim_color  = (C.YELLOW if dkim in ("?", "—", "unguessed")
-                       else C.RED if dkim in ("revoked", "cname-err") else C.GREEN)
+                       else C.RED if dkim in ("revoked", "malformed", "cname-err") else C.GREEN)
         rbl_color   = (C.GREEN if rbl == "clean"
                        else C.YELLOW if rbl in ("partial", "?", "—") else C.RED)
 
@@ -2580,7 +2577,7 @@ def dkim_verdict(found, wildcard, ns_state):
     if "dangling" in statuses:
         return "cname-err"
     if found:
-        return "revoked"
+        return "revoked" if "revoked" in statuses else "malformed"
     if ns_state == "present":
         return "unguessed"  # keys exist, just not under any selector we know
     # "?" not "—": an unmatched selector is unknown, not known-absent.
@@ -3341,7 +3338,6 @@ def do_compare(domain_a, domain_b, types, resolver):
 
     sep_line = f"  {C.DIM}{'─' * 8}  {'─' * col}  {C.CYAN}│{C.DIM}  {'─' * col}{C.RESET}"
 
-    prev_same = None
     for rtype in all_types:
         vals_a = flat_a.get(rtype, [])
         vals_b = flat_b.get(rtype, [])
@@ -3653,7 +3649,7 @@ def main():
     # dict.fromkeys drops repeats (after lowercasing) and keeps the order.
     domains = list(dict.fromkeys(a for a in map(to_ascii_domain, domains) if a))
 
-    if not domains and not args.compare and not args.init_config and not args.mail_headers:
+    if not domains and not args.compare and not args.mail_headers:
         parser.print_help()
         if len(sys.argv) == 1:
             sys.exit(0)  # bare run: help is the answer, not an error
@@ -3809,4 +3805,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        sys.exit(130)  # the shell's code for Ctrl+C
