@@ -57,7 +57,7 @@ client2.is
 | `--hide-empty` | Skip record types that return no data |
 | `--no-color` | Disable color output |
 | `--json` | Output DNS records as JSON |
-| `--output FILE` | Save full output to file (ANSI codes stripped) |
+| `--output FILE` | Save full output to file (ANSI codes stripped); refused when it is also the `-f` or `--zone-file` file |
 | `--init-config` | Create default config file at `~/.dns_lookup.conf` |
 
 ### Checks
@@ -133,7 +133,7 @@ python3 dns_lookup.py example.com -r A MX TXT
 Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colour-coded: green (>90 days), yellow (<90), red (<30). Requires `python-whois`.
 
 ### Mail audit (`--mail-audit`)
-**SPF** — detects `+all` / `~all` / `-all`, lists includes, warns if the lookup count, included records counted too, exceeds the RFC limit of 10, and flags an include whose target has no SPF record (receivers may then reject the whole record). A record with no `all` but a `redirect=` is complete, not broken (RFC 7208 §6.1) — `sap.com`, `web.de` and `gmx.net` all publish one.  
+**SPF** — detects `+all` / `~all` / `-all`, lists includes, warns if the lookup count, included records counted too, exceeds the RFC limit of 10, and flags an include whose target has no SPF record (receivers may then reject the whole record). A record with no `all` but a `redirect=` is complete, not broken (RFC 7208 §6.1) — `sap.com`, `web.de` and `gmx.net` all publish one — and is judged by the `all` of the record it points to.  
 **DMARC** — reports policy (`none`/`quarantine`/`reject`), `pct=` coverage, missing `rua=`.  
 **DKIM** — detects the mail provider from MX/SPF and probes its known selectors first, then 52 common ones plus year-named selectors (`2026`, `dkim2026` and the two years before). Flags revoked keys (empty `p=`), collapses a `*._domainkey` wildcard (spotted by probing a made-up selector) into one line instead of one hit per selector, and selectors whose CNAME is published but resolves to nothing — in Microsoft 365 that normally means the `selector1`/`selector2` CNAMEs were created but DKIM signing was never enabled for the domain. Selectors cannot be enumerated via DNS, so when none matches it asks whether `_domainkey.<domain>` exists at all (RFC 8020). NOERROR means keys are published under a selector it could not guess, shown as `unguessed` in the summary table. NXDOMAIN is reported as "probably nothing published" but stays inconclusive, because some DNS hosts (AWS Route 53, for one) answer NXDOMAIN there even when selectors exist. A random sibling name is queried as a control, so wildcards and servers that answer NOERROR for everything do not produce a false "present".  
 `--mail-audit` probes all 58 selectors. The `--summary` table stops after the 25 most likely ones, because guessing the whole list costs about 60 DNS queries per domain and a few hundred domains then hammer the resolver hard enough to be rate-limited — which shows up as `?` and reads as the domain's fault. `?` already means "unknown", so pass `--mail-audit` or `--dkim-selector` when you need certainty for one domain.  
@@ -185,7 +185,7 @@ Mail clients may send passwords to `autodiscover` and `autoconfig`, so either on
 A trusted certificate proves that whoever controls the name *today* got one issued. After a completed takeover that is the attacker, so read `OWNED` as "no problem found", not as proof. Like the other checks, it is skipped with `--json`.
 
 ### HTTP / HTTPS (`--http`)
-HEAD request to both `https://` and `http://` (retried with GET if the server answers HEAD with 405/501), manually follows the full redirect chain, prints each hop with its status code.
+HEAD request to both `https://` and `http://` (retried with GET if the server answers HEAD with 405/501), manually follows the full redirect chain, prints each hop with its status code. A redirect to anything but `http://` or `https://` is shown, not followed.
 
 ### SSL / TLS (`--ssl`)
 Connects to port 443 and inspects the certificate: negotiated TLS protocol version, expiry (colour-coded), issuer, SANs, domain-match check, and self-signed detection. Also reports whether the certificate is trusted by validating the chain (flagging expired, self-signed, or hostname-mismatch certs).
@@ -212,7 +212,7 @@ Probes 50+ common subdomains (`www`, `mail`, `api`, `vpn`, `admin`, `staging`, `
 Measures A record query response time across 6 public resolvers plus authoritative nameservers. Displays an ASCII bar chart — green <100ms, yellow <250ms, red >250ms.
 
 ### Propagation check (`--propagation`)
-Queries 6 public resolvers + authoritative NS in parallel and compares answers to consensus. Mismatches highlighted in red. When no answer is shared by more than half the servers, the domain almost certainly hands out IPs by location (geo-DNS/CDN), so differences are shown in yellow with a note instead. Defaults to A/AAAA/MX/NS; use `-r` to specify types.
+Queries 6 public resolvers + authoritative NS in parallel and compares answers to consensus. Mismatches highlighted in red, and so is a server with no record while others have one. When no answer is shared by more than half the servers, the domain almost certainly hands out IPs by location (geo-DNS/CDN), so differences are shown in yellow with a note instead. Defaults to A/AAAA/MX/NS; use `-r` to specify types.
 
 ### DNSSEC validation (`--dnssec`)
 Asks a validating resolver — the `--resolver` you gave, else Cloudflare's 1.1.1.1 — about the domain, and reads the DS record at the parent and the DNSKEY records in the zone with checking disabled, so broken signatures cannot hide them. For a subdomain, DS and DNSKEY are checked at the zone it belongs to. The verdict is one of: validated (AD flag set; the RRSIG signatures and their expiry dates are listed), not signed (a warning: DNSSEC is optional), signed but no DS at the parent, **broken** (a DS with no DNSKEY, or a SERVFAIL that goes away with checking disabled: validating resolvers cannot reach the domain), or a domain that does not exist. A name in a signed zone that is an alias (CNAME) into an unsigned one is reported as such: the answer as a whole cannot be validated. It also warns about outdated crypto that RFC 8624 retires: signing algorithms 1, 3, 5, 6, 7 and 12 (RSAMD5, DSA, RSASHA1, GOST) and SHA-1 or GOST DS digests. If 1.1.1.1 does not answer (some networks block it) and no `--resolver` was given, the check falls back to the system resolver and says so, since that resolver may not validate.
@@ -360,3 +360,4 @@ every push to `main`, apart from the tests, since an outage elsewhere can fail i
 - `--mail-headers` reads from stdin — pipe a UTF-8 file or paste interactively.
 - `--cert-chain` uses the `openssl` CLI if installed, otherwise falls back to the Python `ssl` module.
 - `--compare` and `--mail-headers` do not require a domain argument.
+- `--watch` and `--compare` show DNS records only; a note on stderr names the checks (and `--json`) they skip. `--watch`, `--compare` and `--mail-headers` cannot be combined.

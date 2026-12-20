@@ -2828,5 +2828,117 @@ class PrivateNameserverTests(unittest.TestCase):
         self.assertEqual(dl.private_nameservers({}), [])
 
 
+class SixthAuditTests(unittest.TestCase):
+    run_main = InputAndOutputTests.run_main
+
+    def test_output_never_empties_a_file_before_the_input_is_checked(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "keep.txt")
+            for argv in (("-f", path), ("example.test", "--zone-file", path),
+                         ("https://example.test/",), ("example.test", "-r", "ZZZ"),
+                         ("--compare", "a..b", "example.test")):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("example.test\n")
+                code, _, _ = self.run_main(*argv, "--output", path)
+                self.assertEqual(code, 1, argv)
+                with open(path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "example.test\n", argv)
+
+    def test_output_is_on_disk_line_by_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "watch.log")
+            with contextlib.redirect_stdout(io.StringIO()):
+                tee = dl.Tee(path)
+                tee.write("a change\n")
+            self.addCleanup(tee.close)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "a change\n")
+            tee.close()
+
+    def test_flags_a_mode_drops_are_named(self):
+        with mock.patch.object(dl, "do_watch"), mock.patch.object(dl, "do_compare"):
+            _, _, err = self.run_main("example.test", "--watch", "60", "--ssl")
+            self.assertIn("--watch prints DNS records only; skipped: ssl", err)
+            _, _, err = self.run_main("--compare", "a.test", "b.test", "--json")
+            self.assertIn("--compare prints DNS records only; skipped: json", err)
+            _, _, err = self.run_main("example.test", "--watch", "60")
+            self.assertNotIn("skipped", err)
+        code, _, err = self.run_main("--compare", "a.test", "b.test", "--watch", "1")
+        self.assertEqual(code, 2)
+        self.assertIn("not allowed with", err)
+
+    def propagation(self, answers):
+        labels = [(label, "192.0.2.1") for label in answers]
+        out = io.StringIO()
+        with mock.patch.object(dl, "get_resolver_list", return_value=labels), \
+             mock.patch.object(dl, "propagation_query",
+                               side_effect=lambda label, *_: (label, *answers[label])), \
+             mock.patch.object(dl.C, "RED", "<red>"), contextlib.redirect_stdout(out):
+            dl.do_propagation("example.test", ["A"], None)
+        return out.getvalue()
+
+    def test_a_server_without_the_new_record_is_red(self):
+        none = ([], "NOANSWER")
+        self.assertIn("<red>NOANSWER", self.propagation({"R1": none, "Auth": (["192.0.2.9"], None)}))
+        self.assertNotIn("<red>", self.propagation({"R1": none, "Auth": none}))
+
+    def test_summary_probes_the_given_selector(self):
+        class R:
+            def resolve(self, name, rtype):
+                if name == "odd77._domainkey.example.test":
+                    return FakeAnswer([FakeTXT("v=DKIM1; p=abc")])
+                raise dl.dns.resolver.NXDOMAIN()
+        shown = {}
+        with mock.patch.object(dl, "ssl_get_cert", side_effect=OSError), \
+             mock.patch.object(dl, "http_check_one", return_value=("", None, [], "x")), \
+             mock.patch.object(dl, "build_resolver", return_value=R()), \
+             mock.patch.object(dl, "dmarc_lookup", return_value=([], "example.test")), \
+             mock.patch.object(dl, "print_summary_table", side_effect=lambda rows: shown.update(rows[0])):
+            self.run_main("example.test", "--summary", "--dkim-selector", "odd77")
+        self.assertEqual(shown["dkim"], "odd77")
+
+    def test_spf_redirect_is_judged_by_its_target(self):
+        txt = {"open.test": ["v=spf1 +all"], "soft.test": ["v=spf1 ~all"], "hard.test": ["v=spf1 -all"],
+               "hop.test": ["v=spf1 redirect=open.test"], "two.test": ["v=spf1 -all", "v=spf1 ~all"],
+               "loop.test": ["v=spf1 redirect=loop.test"]}
+
+        class R:
+            def resolve(self, name, rtype):
+                if name == "down.test":
+                    raise dl.dns.exception.Timeout()
+                if name not in txt:
+                    raise dl.dns.resolver.NXDOMAIN()
+                return [FakeTXT(t) for t in txt[name]]
+        for target, level in (("open.test", "fail"), ("hop.test", "fail"), ("soft.test", "warn"),
+                              ("hard.test", "ok"), ("two.test", "fail"), ("gone.test", "fail"),
+                              ("loop.test", "fail"), ("down.test", "unknown"), ("%{d}.test", "unknown")):
+            found = dl.parse_spf(f"v=spf1 redirect={target}", R())
+            self.assertEqual(found[0][0], level, target)
+            self.assertEqual("ok" in [l for l, _ in found], level == "ok", target)
+        # A target that could not be read is unknown, not a zero.
+        txt["example.test"] = ["v=spf1 redirect=down.test"]
+        out = io.StringIO()
+        with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."), \
+             contextlib.redirect_stdout(out):
+            dl.do_mail_audit("example.test", R())
+        self.assertIn("score incomplete — lookup failed for SPF", out.getvalue())
+
+    def test_a_broken_web_answer_cannot_send_escape_codes(self):
+        for error in (dl.urllib.error.URLError("\x1b[2Jbad"), ValueError("\x1b[2Jbad")):
+            with mock.patch.object(dl.urllib.request, "build_opener") as opener:
+                opener.return_value.open.side_effect = error
+                self.assertNotIn("\x1b", dl.http_check_one("http://a.test")[3])
+
+    def test_a_redirect_to_a_local_file_is_not_opened(self):
+        for location in ("file:///etc/hosts", "FILE:////host/share", "ftp://a.test/x"):
+            with mock.patch.object(dl.urllib.request, "build_opener") as opener:
+                opener.return_value.open.side_effect = dl.urllib.error.HTTPError(
+                    "http://a.test", 302, "Found", {"Location": location}, None)
+                _, code, chain, err = dl.http_check_one("http://a.test")
+            self.assertEqual(opener.return_value.open.call_count, 1, location)
+            self.assertEqual((code, chain), (None, [("http://a.test", 302)]))
+            self.assertIn("not followed", err)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

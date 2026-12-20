@@ -22,7 +22,8 @@ HEADERS = ("Received: from mx.example.net (mx.example.net [8.8.4.4]) by mx.examp
 CHECKS = [
     (["example.com"], ["IPv4 address", "v=spf1 -all"], None),
     (["example.com", "-r", "A", "--json"], ['"ttl"'], None),
-    (["--compare", "example.com", "example.org", "-r", "A", "MX"],
+    # dns.google is always 8.8.8.8 and 8.8.4.4; example.org can share example.com's addresses.
+    (["--compare", "example.com", "dns.google", "-r", "A", "SRV"],
      ["Differences in: A", "1 type(s) identical"], None),
     (["example.com", "-r", "A", "--whois"], ["Registrar", "Expires"], None),
     (["example.com", "-r", "A", "--mail-audit"], ["hard fail", "p=reject"], None),

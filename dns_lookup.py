@@ -388,8 +388,8 @@ def info(msg): return f"{C.BLUE}ℹ  {msg}{C.RESET}"
 
 
 def print_findings(findings):
-    """Print a list of (level, message) tuples using ok/warn/fail/info."""
-    dispatch = {"ok": ok, "warn": warn, "fail": fail, "info": info}
+    """Print a list of (level, message) tuples using ok/warn/fail/info ("unknown" warns)."""
+    dispatch = {"ok": ok, "warn": warn, "unknown": warn, "fail": fail, "info": info}
     for level, msg in findings:
         print(f"  {dispatch.get(level, info)(msg)}")
 
@@ -511,6 +511,36 @@ SPF_LOOKUP = re.compile(r"(?:^|\s)(?:[+~?-]?(?:include|a|mx|ptr|exists)(?=[:/\s]
 SPF_NESTED = re.compile(r"(?:^|\s)(?:[+~?-]?include:|redirect=)(\S+)", re.IGNORECASE)
 
 
+def spf_records(name, resolver):
+    """The SPF records of name; [] when it has none. A failed lookup raises."""
+    try:
+        return [t for t in map(decode_txt, resolver.resolve(name, "TXT")) if is_spf(t)]
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return []
+
+
+def spf_follow_redirect(txt, resolver):
+    """The record whose "all" decides: redirect= hands over to its target when
+    there is no "all" (RFC 7208 §6.1). Returns (record, target name or None,
+    None), or (None, target, finding) when the target cannot be judged."""
+    target = None
+    for _ in range(10):
+        m = re.search(r"\sredirect=(\S+)", txt, re.IGNORECASE)
+        if SPF_ALL.search(txt) or not m:
+            return txt, target, None
+        target = m.group(1)
+        if "%" in target:
+            return None, target, ("unknown", f"Redirect target {target} depends on each mail, so its policy is not judged")
+        try:
+            records = spf_records(target, resolver)
+        except Exception as e:
+            return None, target, ("unknown", f"Redirect target {target} could not be read, so the policy is unknown: {e}")
+        if len(records) != 1:
+            return None, target, ("fail", f"Redirect target {target} has {len(records)} SPF records, must be exactly one — receivers may reject the whole record")
+        txt = records[0]
+    return None, target, ("fail", "redirect= goes on past 10 records — receivers reject the whole record")
+
+
 def spf_lookup_count(txt, resolver=None):
     """(DNS lookups, records not read, names without SPF) to evaluate an SPF record in full.
 
@@ -531,9 +561,7 @@ def spf_lookup_count(txt, resolver=None):
             if "%" in target:
                 continue  # a macro depends on the mail
             try:
-                nested = [t for t in map(decode_txt, resolver.resolve(target, "TXT")) if is_spf(t)]
-            except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-                nested = []
+                nested = spf_records(target, resolver)
             except Exception:
                 unread += 1
                 continue
@@ -545,22 +573,25 @@ def spf_lookup_count(txt, resolver=None):
 
 def parse_spf(txt, resolver=None):
     findings = []
-    m = SPF_ALL.search(txt)
+    policy, target, problem = spf_follow_redirect(txt, resolver) if resolver else (txt, None, None)
+    via = f" (from redirect target {target})" if target else ""
+    m = SPF_ALL.search(policy or "")
     q = (m.group(1) or "+") if m else None  # a bare 'all' means '+all'
-    if q == "+":
-        findings.append(("fail", "'+all' allows ANY server to send — no SPF protection"))
+    if problem:
+        findings.append(problem)
+    elif q == "+":
+        findings.append(("fail", f"'+all' allows ANY server to send — no SPF protection{via}"))
     elif q == "~":
-        findings.append(("warn", "'~all' softfail — servers may still accept spoofed mail"))
+        findings.append(("warn", f"'~all' softfail — servers may still accept spoofed mail{via}"))
     elif q == "-":
-        findings.append(("ok",   "'-all' hard fail — only listed servers may send"))
+        findings.append(("ok",   f"'-all' hard fail — only listed servers may send{via}"))
     elif q == "?":
-        findings.append(("warn", "'?all' neutral — no guidance, treat as no SPF"))
-    elif re.search(r"\bredirect=", txt, re.IGNORECASE):
-        # RFC 7208 §6.1: with no 'all', redirect= supplies the result, so the
-        # record is complete. (With an 'all' present, receivers ignore it.)
+        findings.append(("warn", f"'?all' neutral — no guidance, treat as no SPF{via}"))
+    elif re.search(r"\bredirect=", policy, re.IGNORECASE):
+        # Without a resolver the target cannot be read; the record is complete.
         findings.append(("ok", "redirect= stands in for 'all' — the policy comes from the redirect target"))
     else:
-        findings.append(("warn", "No 'all' mechanism — incomplete SPF record"))
+        findings.append(("warn", f"No 'all' mechanism — incomplete SPF record{via}"))
 
     for inc in re.findall(r"include:(\S+)", txt):
         findings.append(("info", f"Includes: {inc}"))
@@ -569,6 +600,8 @@ def parse_spf(txt, resolver=None):
 
     lc, unread, missing = spf_lookup_count(txt, resolver)
     for name in missing:  # RFC 7208 §5.2 and §6.1: PermError
+        if problem and name == target:
+            continue  # said above
         findings.append(("fail", f"Includes {name}, which has no SPF record — receivers may reject the whole record"))
     if lc > 10:
         findings.append(("warn", f"~{lc} DNS lookups, included records counted — SPF limit is 10, may cause PermError"))
@@ -1051,7 +1084,7 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
         print(f"  {C.DIM}  {dkim_errors} selector lookup(s) failed (timeout / SERVFAIL){C.RESET}")
 
     # Deliverability score. A failed lookup is unknown, not a zero.
-    unknown = [name for name, failed in (("SPF", spf_error), ("DMARC", dmarc_error),
+    unknown = [name for name, failed in (("SPF", spf_error or "unknown" in spf_levels), ("DMARC", dmarc_error),
                                          ("DKIM", probed and dkim_errors == len(probed))) if failed]
     if unknown:
         print(f"\n  {warn('Deliverability score incomplete — lookup failed for ' + ', '.join(unknown))}")
@@ -1199,13 +1232,16 @@ def http_check_one(url, timeout=8):
                     # Raw í or a space in Location: encode it, as urllib's own redirects do.
                     current = quote(urljoin(current, location),
                                     encoding="iso-8859-1", safe=string.punctuation)
+                    if urlparse(current).scheme not in ("http", "https"):
+                        # urllib would open file:// on this machine.
+                        return current, None, chain, f"Redirect to {current} not followed: not a web address"
                     continue
                 chain.append((current, e.code))
                 return current, e.code, chain, None
         except urllib.error.URLError as e:
-            return current, None, chain, str(e.reason)
+            return current, None, chain, printable(e.reason)
         except Exception as e:
-            return current, None, chain, str(e)
+            return current, None, chain, printable(e)  # may quote the server's own bytes
     return current, None, chain, "Too many redirects"
 
 
@@ -2264,7 +2300,8 @@ def do_propagation(domain, types, resolver, timeout=5.0):
             vals, err = results.get(label, ([], "no result"))
             label_str = f"{label:<22}"
             if err:
-                color = C.RED if err not in ("NOANSWER",) else C.DIM
+                # No record is only normal when nobody has one.
+                color = C.DIM if err == "NOANSWER" and not consensus_vals else C.RED
                 print(f"  {C.DIM}{label_str}{C.RESET}  {color}{err}{C.RESET}")
             else:
                 match = set(vals) == consensus_vals
@@ -2550,7 +2587,7 @@ def dkim_verdict(found, wildcard, ns_state):
     return "?"
 
 
-def collect_summary_row(domain, dns_results, resolver, timeout):
+def collect_summary_row(domain, dns_results, resolver, timeout, dkim_selector=None):
     """Collect summary data for a domain non-interactively."""
     row = {"domain": domain}
 
@@ -2605,7 +2642,8 @@ def collect_summary_row(domain, dns_results, resolver, timeout):
         row["dmarc"] = "ERR"  # lookup failed: unknown, not missing
 
     # DKIM — probe provider-derived and common selectors
-    dkim_found, _, _, _, dkim_wild = check_dkim(domain, resolver, quick=True)
+    dkim_found, _, _, _, dkim_wild = check_dkim(
+        domain, resolver, extra_selectors=[dkim_selector], quick=True)
     ns_state = (dkim_namespace_state(domain, resolver)
                 if not dkim_found and not dkim_wild else None)
     row["dkim"] = dkim_verdict(dkim_found, dkim_wild, ns_state)
@@ -3481,7 +3519,8 @@ def build_parser():
                    help="Check propagation across public resolvers + authoritative NS")
     p.add_argument("--all-checks",     action="store_true",
                    help="Run all checks")
-    p.add_argument("--mail-headers",   action="store_true",
+    alone = p.add_mutually_exclusive_group()  # each of these takes over the run
+    alone.add_argument("--mail-headers", action="store_true",
                    help="Analyse raw email headers (paste from stdin)")
     p.add_argument("--summary",        action="store_true",
                    help="Print one-line-per-domain summary table at end (best with -f)")
@@ -3497,9 +3536,9 @@ def build_parser():
                    help="Check IPv6 readiness (AAAA, MX IPv6, PTR)")
     p.add_argument("--caa",            action="store_true",
                    help="Show which CAs may issue certificates (CAA, parents included)")
-    p.add_argument("--watch",          type=positive(int), metavar="SECONDS",
+    alone.add_argument("--watch",      type=positive(int), metavar="SECONDS",
                    help="Re-query every N seconds and highlight changes")
-    p.add_argument("--compare",         nargs=2, metavar=("DOMAIN_A", "DOMAIN_B"),
+    alone.add_argument("--compare",     nargs=2, metavar=("DOMAIN_A", "DOMAIN_B"),
                    help="Compare DNS records of two domains side by side")
     p.add_argument("--init-config",     action="store_true",
                    help=f"Create default config file at {CONFIG_PATH}")
@@ -3544,7 +3583,8 @@ class Tee:
     """Write to both stdout and a file."""
     def __init__(self, filepath):
         self.terminal = sys.stdout
-        self.logfile  = open(filepath, "w", encoding="utf-8")
+        # Line by line: --watch runs for days and may be killed.
+        self.logfile  = open(filepath, "w", encoding="utf-8", buffering=1)
 
     def write(self, msg):
         self.terminal.write(msg)
@@ -3593,14 +3633,11 @@ def main():
     if args.no_color or os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         no_color()
 
-    tee = None
-    if args.output:
-        try:
-            tee = Tee(args.output)
-        except OSError as e:
-            print(f"{C.RED}Error: cannot write {args.output}: {e.strerror}{C.RESET}")
+    for path in (args.file, args.zone_file):
+        if args.output and path and os.path.exists(args.output) and os.path.exists(path) \
+                and os.path.samefile(args.output, path):
+            print(f"{C.RED}Error: --output would overwrite the input file {path}{C.RESET}")
             sys.exit(1)
-        sys.stdout = tee
 
     domains = list(args.domains)
     if args.file:
@@ -3657,12 +3694,30 @@ def main():
     checks["summary"]      = args.summary
     run_watch   = args.watch
     run_compare = args.compare
+    if run_compare:
+        pair = [to_ascii_domain(d) for d in run_compare]
+        if not all(pair):
+            print(f"{C.RED}Error: invalid domain name in --compare{C.RESET}")
+            sys.exit(1)
 
-    if args.json:
+    mode = "--watch" if run_watch else "--compare" if run_compare else "--json" if args.json else None
+    if mode:
         skipped = [f for f, on in checks.items() if on and f != "mail_headers"]
+        if args.json and mode != "--json":
+            skipped.append("json")
         if skipped:
-            print(f"Note: --json prints DNS records only; skipped: {', '.join(skipped)}",
+            print(f"Note: {mode} prints DNS records only; skipped: {', '.join(skipped)}",
                   file=sys.stderr)
+
+    # Opening empties the file, so only once every input is read and checked.
+    tee = None
+    if args.output:
+        try:
+            tee = Tee(args.output)
+        except OSError as e:
+            print(f"{C.RED}Error: cannot write {args.output}: {e.strerror}{C.RESET}")
+            sys.exit(1)
+        sys.stdout = tee
 
     if not args.json and domains:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -3682,10 +3737,6 @@ def main():
 
     # ── Compare mode ──
     if run_compare:
-        pair = [to_ascii_domain(d) for d in run_compare]
-        if not all(pair):
-            print(f"{C.RED}Error: invalid domain name in --compare{C.RESET}")
-            sys.exit(1)
         do_compare(pair[0], pair[1], types, resolver)
         if tee:
             sys.stdout = tee.terminal
@@ -3742,7 +3793,7 @@ def main():
         with ThreadPoolExecutor(max_workers=8) as ex:
             summary_rows = list(ex.map(
                 lambda item: collect_summary_row(item[0], item[1],
-                                                 resolver, args.timeout),
+                                                 resolver, args.timeout, args.dkim_selector),
                 all_results.items()))
         print_summary_table(summary_rows)
 
