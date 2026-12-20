@@ -397,6 +397,13 @@ def print_findings(findings):
 
 # ── Core DNS lookup ───────────────────────────────────────────────────────────
 
+class Pool(ThreadPoolExecutor):
+    """A thread pool whose "with" block does not wait for running lookups after
+    Ctrl+C: with a dead resolver that took over a minute."""
+    def __exit__(self, exc_type, *_):
+        self.shutdown(wait=exc_type is None)
+
+
 def query_domain(domain, types, resolver):
     def query_one(rtype):
         try:
@@ -417,7 +424,7 @@ def query_domain(domain, types, resolver):
 
     # All types at once: a dead resolver then costs one timeout, not 15.
     # map() keeps the results in the order the types were asked for.
-    with ThreadPoolExecutor(max_workers=max(1, len(types))) as ex:
+    with Pool(max_workers=max(1, len(types))) as ex:
         return dict(zip(types, ex.map(query_one, types)))
 
 
@@ -525,7 +532,7 @@ def spf_follow_redirect(txt, resolver):
     there is no "all" (RFC 7208 §6.1). Returns (record, target name or None,
     None), or (None, target, finding) when the target cannot be judged."""
     target = None
-    for _ in range(10):
+    for _ in range(11):  # this record and the 10 lookups RFC 7208 §4.6.4 allows
         m = re.search(r"\sredirect=(\S+)", txt, re.IGNORECASE)
         if SPF_ALL.search(txt) or not m:
             return txt, target, None
@@ -539,7 +546,7 @@ def spf_follow_redirect(txt, resolver):
         if len(records) != 1:
             return None, target, ("fail", f"Redirect target {target} has {len(records)} SPF records, must be exactly one — receivers may reject the whole record")
         txt = records[0]
-    return None, target, ("fail", "redirect= goes on past 10 records — receivers reject the whole record")
+    return None, target, ("fail", "more than 10 redirects in a row — receivers reject the whole record")
 
 
 def spf_lookup_count(txt, resolver=None):
@@ -763,10 +770,7 @@ def dkim_provider_hints(domain, resolver, spf_txt=None):
         haystack.append(spf_txt.lower())
     else:
         try:
-            for r in resolver.resolve(domain, "TXT"):
-                txt = decode_txt(r)
-                if is_spf(txt):
-                    haystack.append(txt.lower())
+            haystack += [t.lower() for t in spf_records(domain, resolver)]
         except Exception:
             pass
 
@@ -966,30 +970,23 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
 
     # SPF
     print(f"\n  {C.BOLD}SPF{C.RESET}")
-    spf_records = []
-    spf_error = None
+    spf_txts, spf_error = [], None
     try:
-        answers = resolver.resolve(domain, "TXT")
-        for r in answers:
-            txt = decode_txt(r)
-            if is_spf(txt):
-                spf_records.append(txt)
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-        pass
+        spf_txts = spf_records(domain, resolver)
     except Exception as e:
         spf_error = e  # a timeout says nothing about whether SPF exists
 
-    spf_findings = parse_spf(spf_records[0], resolver) if len(spf_records) == 1 else []
+    spf_findings = parse_spf(spf_txts[0], resolver) if len(spf_txts) == 1 else []
     if spf_error:
         print(f"  {warn(f'SPF lookup failed: {spf_error}')}")
-    elif not spf_records:
+    elif not spf_txts:
         print(f"  {fail('No SPF record found')}")
-    elif len(spf_records) > 1:
-        print(f"  {fail(f'{len(spf_records)} SPF records found — must be exactly one')}")
-        for r in spf_records:
+    elif len(spf_txts) > 1:
+        print(f"  {fail(f'{len(spf_txts)} SPF records found — must be exactly one')}")
+        for r in spf_txts:
             print(f"  {C.DIM}  {r}{C.RESET}")
     else:
-        print(f"  {C.DIM}  {spf_records[0]}{C.RESET}")
+        print(f"  {C.DIM}  {spf_txts[0]}{C.RESET}")
         print_findings(spf_findings)
 
     # Mail deliverability score
@@ -1030,7 +1027,7 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
     extra = [dkim_selector] if dkim_selector else None
     dkim_found, probed, providers, dkim_errors, dkim_wild = check_dkim(
         domain, resolver, extra_selectors=extra,
-        spf_txt=spf_records[0] if len(spf_records) == 1 else None)
+        spf_txt=spf_txts[0] if len(spf_txts) == 1 else None)
     print(f"\n  {C.BOLD}DKIM  ({len(probed)} selectors probed){C.RESET}")
     if providers:
         print(f"  {C.DIM}  Provider hints (MX/SPF): {', '.join(providers)}{C.RESET}")
@@ -1088,7 +1085,7 @@ def do_mail_audit(domain, resolver, dkim_selector=None):
     unknown = [name for name, failed in (("SPF", spf_error or "unknown" in spf_levels), ("DMARC", dmarc_error),
                                          ("DKIM", probed and dkim_errors == len(probed))) if failed]
     if unknown:
-        print(f"\n  {warn('Deliverability score incomplete — lookup failed for ' + ', '.join(unknown))}")
+        print(f"\n  {warn('Deliverability score incomplete — could not check ' + ', '.join(unknown))}")
         return
     score = spf_score + dmarc_score + dkim_score
     score_colors = [C.RED, C.RED, C.YELLOW, C.GREEN]
@@ -1474,7 +1471,7 @@ def do_rbl_check(domain, resolver):
 
         listed_on = []
         errors    = []
-        with ThreadPoolExecutor(max_workers=20) as ex:
+        with Pool(max_workers=20) as ex:
             futures = {ex.submit(rbl_check_one, rev, rbl, resolver): rbl
                        for rbl in RBL_LISTS}
             for fut in as_completed(futures):
@@ -1594,7 +1591,7 @@ def do_mx_ports(domain, resolver):
         except Exception:
             host_ip[host] = None  # reported below as "could not resolve"
     # All hosts and ports at once: filtered ports each wait out the full timeout.
-    with ThreadPoolExecutor(max_workers=20) as ex:
+    with Pool(max_workers=20) as ex:
         jobs = {(ip, port): ex.submit(scan_port, ip, port, 5)
                 for ip in set(host_ip.values()) if ip for port in ports}
     is_open = {key: fut.result()[1] for key, fut in jobs.items()}
@@ -1658,7 +1655,7 @@ def do_subdomain_check(domain, resolver):
 
     subs = list(COMMON_SUBDOMAINS)
     found, same, failed = [], [], []
-    with ThreadPoolExecutor(max_workers=30) as ex:
+    with Pool(max_workers=30) as ex:
         futures = {ex.submit(probe_subdomain, sub, domain, resolver): sub for sub in subs}
         for fut in as_completed(futures):
             try:
@@ -2135,7 +2132,7 @@ def do_verify_subdomains(domain, zone, resolver, timeout=8):
         except Exception as e:
             return fqdn, "UNVERIFIED", f"check failed: {e}"
 
-    with ThreadPoolExecutor(max_workers=20) as ex:
+    with Pool(max_workers=20) as ex:
         rows = list(ex.map(check, hosts))
     rows.sort(key=lambda r: (VERDICTS.index(r[1]), r[0]))
 
@@ -2220,7 +2217,7 @@ def do_dns_timing(domain, resolver, timeout=5.0):
         print(f"  {warn('No authoritative nameserver found — public resolvers only')}")
 
     results = {}
-    with ThreadPoolExecutor(max_workers=len(resolvers)) as ex:
+    with Pool(max_workers=len(resolvers)) as ex:
         futures = {
             ex.submit(time_query, label, ip, domain, "A", timeout): label
             for label, ip in resolvers
@@ -2274,7 +2271,7 @@ def do_propagation(domain, types, resolver, timeout=5.0):
         print(f"  {C.DIM}{'─' * 56}{C.RESET}")
 
         results = {}
-        with ThreadPoolExecutor(max_workers=len(resolvers)) as ex:
+        with Pool(max_workers=len(resolvers)) as ex:
             futures = {
                 ex.submit(propagation_query, label, ip, domain, rtype, timeout): label
                 for label, ip in resolvers
@@ -2853,7 +2850,7 @@ def do_port_scan(domain, resolver, timeout=2):
     for ip in ips:
         print(f"\n  {C.BOLD}IP: {ip}{C.RESET}")
         open_ports = []
-        with ThreadPoolExecutor(max_workers=20) as ex:
+        with Pool(max_workers=20) as ex:
             futures = {ex.submit(scan_port, ip, port, timeout): (port, label)
                        for port, label in COMMON_PORTS}
             for fut in as_completed(futures):
@@ -3629,10 +3626,12 @@ def main():
     if args.no_color or os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         no_color()
 
-    for path in (args.file, args.zone_file):
-        if args.output and path and os.path.exists(args.output) and os.path.exists(path) \
-                and os.path.samefile(args.output, path):
-            print(f"{C.RED}Error: --output would overwrite the input file {path}{C.RESET}")
+    if args.output and os.path.exists(args.output):
+        inputs = [p for p in (args.file, args.zone_file) if p and os.path.exists(p)]
+        if args.mail_headers:
+            inputs.append(sys.stdin.fileno())  # "< mail.txt"; samefile takes a number too
+        if any(os.path.samefile(args.output, p) for p in inputs):
+            print(f"{C.RED}Error: --output would overwrite the input file {args.output}{C.RESET}")
             sys.exit(1)
 
     domains = list(args.domains)
@@ -3701,6 +3700,8 @@ def main():
         skipped = [f for f, on in checks.items() if on and f != "mail_headers"]
         if args.json and mode != "--json":
             skipped.append("json")
+        if run_compare and domains:
+            skipped.append(f"{len(domains)} other domain(s)")
         if skipped:
             print(f"Note: {mode} prints DNS records only; skipped: {', '.join(skipped)}",
                   file=sys.stderr)
@@ -3715,7 +3716,7 @@ def main():
             sys.exit(1)
         sys.stdout = tee
 
-    if not args.json and domains:
+    if not args.json and not run_compare and domains:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         ns = args.resolver or "system"
         print(f"\n{C.BOLD}{C.WHITE}DNS Lookup  {C.DIM}{ts}  resolver={ns}{C.RESET}")
@@ -3786,7 +3787,7 @@ def main():
     if checks["summary"] and not args.json:
         # Each row waits on TLS, HTTP and dozens of DNS lookups, so the
         # domains go in parallel; ex.map keeps them in the original order.
-        with ThreadPoolExecutor(max_workers=8) as ex:
+        with Pool(max_workers=8) as ex:
             summary_rows = list(ex.map(
                 lambda item: collect_summary_row(item[0], item[1],
                                                  resolver, args.timeout, args.dkim_selector),
@@ -3808,5 +3809,9 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\nStopped.", file=sys.stderr)
-        sys.exit(130)  # the shell's code for Ctrl+C
+        print("\nStopped.", file=sys.stderr, flush=True)
+        try:
+            sys.stdout.flush()
+        except OSError:
+            pass  # in "| tee log" the same Ctrl+C stops tee
+        os._exit(130)  # the shell's code for Ctrl+C; sys.exit waits for running lookups

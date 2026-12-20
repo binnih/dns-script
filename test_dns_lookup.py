@@ -18,6 +18,9 @@ import os
 import tempfile
 import contextlib
 import io
+import sys
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -2683,7 +2686,7 @@ class ThirdAuditTests(unittest.TestCase):
 
     def test_failed_lookups_do_not_make_a_poor_score(self):
         out = self.shown(dl.do_mail_audit, "example.test", FailedLookupTests.Down())
-        self.assertIn("score incomplete — lookup failed for SPF, DMARC, DKIM", out)
+        self.assertIn("score incomplete — could not check SPF, DMARC, DKIM", out)
         self.assertNotIn("Poor", out)
         with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."):
             out = self.shown(dl.do_mail_audit, "example.test", FakeHostResolver({}))
@@ -2921,7 +2924,7 @@ class SixthAuditTests(unittest.TestCase):
         with mock.patch.object(dl.dns.resolver, "zone_for_name", return_value="example.test."), \
              contextlib.redirect_stdout(out):
             dl.do_mail_audit("example.test", R())
-        self.assertIn("score incomplete — lookup failed for SPF", out.getvalue())
+        self.assertIn("score incomplete — could not check SPF", out.getvalue())
 
     def test_a_broken_web_answer_cannot_send_escape_codes(self):
         for error in (dl.urllib.error.URLError("\x1b[2Jbad"), ValueError("\x1b[2Jbad")):
@@ -2962,12 +2965,53 @@ class SixthAuditTests(unittest.TestCase):
         err = io.StringIO()
         with mock.patch("sys.argv", ["dns_lookup.py", "example.test"]), \
              mock.patch.object(dl.dns.resolver, "Resolver", side_effect=KeyboardInterrupt), \
+             mock.patch.object(os, "_exit", side_effect=sys.exit) as leave, \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
-             self.assertRaises(SystemExit) as stop:
+             self.assertRaises(SystemExit):
             runpy.run_path(dl.__file__, run_name="__main__")
-        self.assertEqual(stop.exception.code, 130)
+        leave.assert_called_once_with(130)  # sys.exit would wait for running lookups
         # Not equal: Python may add a clean-up warning left by an earlier test.
         self.assertTrue(err.getvalue().endswith("\nStopped.\n"), err.getvalue())
+
+    def test_ctrl_c_does_not_wait_for_running_lookups(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with self.assertRaises(KeyboardInterrupt), dl.Pool(max_workers=1) as ex:
+            running = ex.submit(release.wait, 30)
+            raise KeyboardInterrupt
+        self.assertFalse(running.done())
+        with dl.Pool(max_workers=1) as ex:  # without Ctrl+C it still waits
+            done = ex.submit(time.sleep, 0.01)
+        self.assertTrue(done.done())
+
+    def test_output_does_not_empty_the_mail_headers_piped_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mail.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("Subject: kept\n")
+            with open(path, encoding="utf-8") as piped, mock.patch("sys.stdin", piped):
+                code, out, _ = self.run_main("--mail-headers", "--output", path)
+            self.assertEqual(code, 1)
+            self.assertIn("would overwrite", out)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "Subject: kept\n")
+
+    def test_compare_says_it_skips_other_domains(self):
+        with mock.patch.object(dl, "do_compare"):
+            _, out, err = self.run_main("third.test", "--compare", "a.test", "b.test")
+        self.assertIn("skipped: 1 other domain(s)", err)
+        self.assertNotIn("Querying", out)
+
+    def test_ten_spf_redirects_are_allowed_and_eleven_are_not(self):
+        class R:
+            def __init__(self, last):
+                self.last = last
+
+            def resolve(self, name, rtype):
+                n = int(name.split(".")[0])
+                return [FakeTXT("v=spf1 -all" if n == self.last else f"v=spf1 redirect={n + 1}.test")]
+        self.assertEqual(dl.parse_spf("v=spf1 redirect=1.test", R(10))[0][0], "ok")
+        self.assertEqual(dl.parse_spf("v=spf1 redirect=1.test", R(11))[0][0], "fail")
 
 
 if __name__ == "__main__":

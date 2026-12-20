@@ -57,7 +57,7 @@ client2.is
 | `--hide-empty` | Skip record types that return no data |
 | `--no-color` | Disable color output |
 | `--json` | Output DNS records as JSON |
-| `--output FILE` | Save full output to file (ANSI codes stripped); refused when it is also the `-f` or `--zone-file` file |
+| `--output FILE` | Save full output to file (ANSI codes stripped); refused when it is also an input: the `-f` or `--zone-file` file, or the mail headers piped in with `<` |
 | `--init-config` | Create default config file at `~/.dns_lookup.conf` |
 
 ### Checks
@@ -360,4 +360,4 @@ every push to `main`, apart from the tests, since an outage elsewhere can fail i
 - `--mail-headers` reads from stdin — pipe a UTF-8 file or paste interactively.
 - `--cert-chain` uses the `openssl` CLI if installed, otherwise falls back to the Python `ssl` module.
 - `--compare` and `--mail-headers` do not require a domain argument.
-- `--watch` and `--compare` show DNS records only; a note on stderr names the checks (and `--json`) they skip. `--watch`, `--compare` and `--mail-headers` cannot be combined.
+- `--watch` and `--compare` show DNS records only; a note on stderr names what they skip: checks, `--json` and, for `--compare`, any other domains. `--watch`, `--compare` and `--mail-headers` cannot be combined.
