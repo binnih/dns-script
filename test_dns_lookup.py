@@ -41,6 +41,16 @@ class FakeAnswer(list):
         self.qname, self.canonical_name = name, owner or name
 
 
+def missing_name(name, *aliases):
+    """The NXDOMAIN dnspython raises for name, whose reply shows these aliases leading on."""
+    reply = dl.dns.message.make_response(dl.dns.message.make_query(name, "A"))
+    for owner, target in zip((name, *aliases), aliases):
+        reply.answer.append(dl.dns.rrset.from_text(owner + ".", 300, "IN", "CNAME", target + "."))
+    qname = reply.question[0].name
+    return dl.dns.resolver.NXDOMAIN(
+        qnames=[qname], responses={qname: dl.dns.message.from_wire(reply.to_wire())})
+
+
 def ipv4_only(ips):
     """A resolve_ips that finds these A records and no AAAA."""
     return lambda name, resolver, rtype="A": ips if rtype == "A" else []
@@ -317,7 +327,8 @@ class UnfoldHeadersTests(unittest.TestCase):
     def test_doubled_line_breaks_do_not_cut_a_header(self):
         self.assertEqual(dl.unfold_headers("A: 1\n\n\tmore\n\nB: 2\n\n"), ["A: 1 more", "B: 2"])
         # One blank line ends the headers: an indented body is not part of B.
-        self.assertEqual(dl.unfold_headers("A: 1\nB: 2\n\n  body\n"), ["A: 1", "B: 2", " body"])
+        self.assertEqual(dl.unfold_headers("A: 1\nB: 2\n\n  body\n"), ["A: 1", "B: 2"])
+        self.assertEqual(dl.unfold_headers("\nA: 1\n\nB: 2\n"), ["A: 1", "B: 2"])  # an empty line on top
 
     def typed(self, platform, text="", tty=True):
         stdin, out = io.StringIO(text), io.StringIO()
@@ -1000,6 +1011,15 @@ class SummaryColourTests(unittest.TestCase):
         self.assertIn("<R>invalid", out.getvalue())
         self.assertIn("<R>found", out.getvalue())
 
+    def test_only_reject_is_green(self):
+        out = io.StringIO()
+        policies = ["reject", "reject*", "quarantine", "none rua=mailto:a@b.test", "monitor"]
+        with mock.patch.object(dl.C, "RED", "<R>"), mock.patch.object(dl.C, "GREEN", "<G>"), \
+             mock.patch.object(dl.C, "YELLOW", "<Y>"), contextlib.redirect_stdout(out):
+            dl.print_summary_table([{"domain": "a.test", "dmarc": p} for p in policies])
+        for shown in ("<G>reject ", "<G>reject*", "<Y>quarantine", "<R>none rua=", "<R>monitor"):
+            self.assertIn(shown, out.getvalue())
+
 
 class OriginatingIpTests(unittest.TestCase):
     def test_local_hops_are_skipped(self):
@@ -1331,6 +1351,17 @@ class WhoisExpiryTests(unittest.TestCase):
         self.assertIn("(10 days)", out.getvalue())
         self.assertIn("<R>", out.getvalue())
 
+    def test_a_lone_nameserver_is_one_name(self):
+        w = mock.Mock(registrar="R", creation_date=None, updated_date=None,
+                      expiration_date=None, status=None, name_servers="NS1.A.TEST")
+        out = io.StringIO()
+        with mock.patch.object(dl, "WHOIS_AVAILABLE", True), \
+             mock.patch.object(dl, "pywhois", mock.Mock(whois=lambda d: w), create=True), \
+             contextlib.redirect_stdout(out):
+            dl.do_whois("a.test")
+        self.assertEqual(out.getvalue().count("Nameserver"), 1)
+        self.assertIn("ns1.a.test", out.getvalue())
+
 
 class PropagationGeoTests(unittest.TestCase):
     def run_prop(self, answers):
@@ -1438,6 +1469,12 @@ class BuildResolverTests(unittest.TestCase):
                              ["2606:4700:4700::1111"])
             self.assertEqual(dl.build_resolver("1.1.1.1", 3).nameservers, ["1.1.1.1"])
 
+    def test_a_named_resolver_needs_no_system_settings(self):
+        broken = dl.dns.resolver.NoResolverConfiguration("no resolv.conf")
+        with mock.patch.object(dl.dns.resolver.Resolver, "read_resolv_conf", side_effect=broken), \
+             mock.patch.object(dl.dns.resolver.Resolver, "read_registry", side_effect=broken):
+            self.assertEqual(dl.build_resolver("1.1.1.1", 3).nameservers, ["1.1.1.1"])
+
 
 class NullMxTests(unittest.TestCase):
     """RFC 7505: a lone MX target of "." says the domain accepts no mail.
@@ -1482,6 +1519,15 @@ class NullMxTests(unittest.TestCase):
             dl.do_mx_ports("example.test", R())
         self.assertIn("mail.example.test", out.getvalue())
         self.assertNotIn("accepts no mail", out.getvalue())
+
+    def test_an_ipv6_only_mx_host_is_checked(self):
+        r = FakeVerifyResolver({("mail.example.test", "AAAA"): ["2001:db8::25"],
+                                ("example.test", "MX"): [mock.Mock(preference=10, exchange="mail.example.test.")]})
+        out = io.StringIO()
+        with mock.patch.object(dl, "scan_port", side_effect=lambda ip, port, t: (port, ip == "2001:db8::25")), \
+             contextlib.redirect_stdout(out):
+            dl.do_mx_ports("example.test", r)
+        self.assertIn("Port 25   (SMTP) open", out.getvalue())
 
 
 class RecordTypeFilterTests(unittest.TestCase):
@@ -1693,15 +1739,16 @@ note     3600 IN TXT   "no address here"
 
 
 class FakeVerifyResolver:
-    """Answers from {(name, rtype): [values]}; listed names are NXDOMAIN, the rest NoAnswer."""
-    def __init__(self, answers, nxdomain=()):
-        self.answers, self.nxdomain = answers, nxdomain
+    """Answers from {(name, rtype): [values]}; listed names are NXDOMAIN, the rest NoAnswer.
+    aliases is the chain of CNAMEs every reply shows."""
+    def __init__(self, answers, nxdomain=(), aliases=()):
+        self.answers, self.nxdomain, self.aliases = answers, nxdomain, aliases
 
     def resolve(self, name, rtype):
         if name in self.nxdomain:
-            raise dl.dns.resolver.NXDOMAIN()
+            raise missing_name(name, *self.aliases)
         if (str(name), rtype) in self.answers:
-            return self.answers[(str(name), rtype)]
+            return FakeAnswer(self.answers[(str(name), rtype)], name, [name, *self.aliases][-1])
         raise dl.dns.resolver.NoAnswer()
 
 
@@ -1726,11 +1773,32 @@ class VerifyHostTests(unittest.TestCase):
             return dl.verify_host("sub.example.test", records, self.APEX, resolver)
 
     def test_cname_to_nothing_is_dangling(self):
-        r = FakeVerifyResolver({}, nxdomain={"sub.example.test"})
-        self.assertEqual(self.verify({"CNAME": ["gone.azurewebsites.net"]}, r)[0], "DANGLING")
+        for aliases in (("gone.azurewebsites.net",), ()):  # (): live DNS lost the alias the zone file has
+            r = FakeVerifyResolver({}, nxdomain={"sub.example.test"}, aliases=aliases)
+            self.assertEqual(self.verify({"CNAME": ["gone.azurewebsites.net"]}, r)[0], "DANGLING")
+
+    def test_the_last_alias_decides_not_the_first(self):
+        # The middle name can sit in a zone of its own, which nothing else here checks.
+        records = {"CNAME": ["shop.eu.example.test"]}
+        r = FakeVerifyResolver({}, {"sub.example.test"}, ("shop.eu.example.test", "gone.azurewebsites.net"))
+        verdict, detail = self.verify(records, r)
+        self.assertEqual(verdict, "DANGLING")
+        self.assertIn("shop.eu.example.test → gone.azurewebsites.net does not resolve", detail)
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]},
+                               aliases=("shop.eu.example.test", "x.github.io"))
+        page = ("https://sub.example.test", 404, [("https://sub.example.test", 404)], None)
+        self.assertEqual(self.verify(records, r, http=page, body="There isn't a GitHub Pages site here")[0],
+                         "DANGLING")
+
+    def test_a_redirect_to_a_dead_page_is_still_an_answer(self):
+        r = FakeVerifyResolver({("sub.example.test", "A"): ["8.8.4.4"]})
+        dead = ("https://gone.test/", None, [("https://sub.example.test", 301)], "timed out")
+        verdict, detail = self.verify({"A": ["8.8.4.4"]}, r, http=dead, cert={})
+        self.assertEqual(verdict, "OWNED")
+        self.assertIn("HTTP 301; trusted certificate", detail)
 
     def test_missing_target_inside_the_zone_is_dead_not_a_takeover(self):
-        r = FakeVerifyResolver({}, nxdomain={"sub.example.test"})
+        r = FakeVerifyResolver({}, nxdomain={"sub.example.test"}, aliases=("old-shop.example.test",))
         verdict, detail = self.verify({"CNAME": ["old-shop.example.test"]}, r)
         self.assertEqual(verdict, "DEAD")
         self.assertIn("does not exist in this zone", detail)
@@ -1957,7 +2025,7 @@ class MicrosoftNamesTests(unittest.TestCase):
 
     def test_retired_microsoft_target_is_dead_not_a_takeover(self):
         fqdn = "lyncdiscover.example.test"
-        r = FakeVerifyResolver({}, nxdomain={fqdn})
+        r = FakeVerifyResolver({}, nxdomain={fqdn}, aliases=("webdir.online.lync.com",))
         verdict, detail = self.verify_name(fqdn, "Managed", ("webdir.online.lync.com",), r)
         self.assertEqual(verdict, "DEAD")
         self.assertIn("remove the record", detail)
@@ -2420,10 +2488,21 @@ class InputAndOutputTests(unittest.TestCase):
                 self.assertIn(text, out)
 
     def test_urls_ports_and_spaces_are_not_domains(self):
-        for name in ("https://example.com/", "example.com/x", "example.com:443", "a b.com"):
+        for name in ("https://example.com/", "example.com/x", "example.com:443", "a b.com", "8.8.8.8"):
             self.assertIsNone(dl.to_ascii_domain(name), name)
         self.assertEqual(dl.to_ascii_domain(" _dmarc.Example.com. "), "_dmarc.example.com")
+        self.assertEqual(dl.to_ascii_domain("8.8.8.8.in-addr.arpa"), "8.8.8.8.in-addr.arpa")
 
+    def test_json_is_refused_with_mail_headers(self):
+        with mock.patch.object(dl, "do_mail_headers"):
+            code, out, err = self.run_main("--mail-headers", "--json")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("--json does not work with --mail-headers", err)
+
+    def test_timeout_reaches_the_http_check(self):
+        with mock.patch.object(dl, "http_check_one", return_value=("x", 200, [("x", 200)], None)) as http:
+            self.run_main("a.test", "--http", "--timeout", "30")
+        self.assertEqual([c.args[1] for c in http.call_args_list], [30, 30])
     def test_letters_that_would_name_another_domain_are_refused(self):
         self.assertIsNone(dl.to_ascii_domain("straße.de"))
         self.assertIsNone(dl.to_ascii_domain("STRAẞE.de"))
@@ -2679,6 +2758,28 @@ class ThirdAuditTests(unittest.TestCase):
         self.assertIn("no answer from zen.spamhaus.org", out)
         self.assertNotIn("clean", out)
         self.assertIn("clean", self.headers("X-Originating-IP: [8.8.4.4]\n"))
+
+    def test_sender_address_in_round_brackets(self):
+        # Microsoft 365 writes it so. 15.20.9412.10 is a version, and 52.101.1.1 the server that took the mail.
+        out = self.headers("Received: from mail.sender.test (8.8.4.4) by x.mail.protection.outlook.com\n"
+                           " (52.101.1.1) with Microsoft SMTP Server id 15.20.9412.10; Mon, 21 Dec 2026\n")
+        self.assertIn("Originating IP: 8.8.4.4", out)
+        out = self.headers("Received: from pc (10.0.0.5) by relay.test (52.101.1.1) with SMTP\n")
+        self.assertIn("No public IPv4 sender address", out)
+
+    def test_header_check_uses_every_blacklist(self):
+        with mock.patch.object(dl, "RBL_LISTS", ["a.test", "mine.test"]):
+            out = self.headers("X-Originating-IP: [8.8.4.4]\n", refused={"mine.test"})
+        self.assertIn("no answer from mine.test", out)
+
+    def test_forged_results_are_told_apart(self):
+        out = self.headers("Authentication-Results: mx.me.test; spf=fail\n"
+                           "Authentication-Results: spf=softfail (sender IP is 8.8.4.4) smtp.mailfrom=a.test; dkim=none\n"
+                           "Authentication-Results: mx.bank.test 1; dmarc=pass\nFrom: ceo@bank.test\n"
+                           "\nAuthentication-Results: body.test; spf=pass\n")
+        self.assertRegex(out, r"(?s)a sender can forge the rest.*1\.  says it is from mx\.me\.test.*fail"
+                              r".*2\.  names no server.*softfail.*3\.  says it is from mx\.bank\.test.*pass")
+        self.assertNotIn("body.test", out)
 
     def test_belarus_host_and_ipv6_sender(self):
         out = self.headers("Received: from mail.tut.by (mail.tut.by [IPv6:2001:db8::1]) by mx.example.test with ESMTP\n")
