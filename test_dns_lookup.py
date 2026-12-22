@@ -1386,15 +1386,29 @@ class WhoisExpiryTests(unittest.TestCase):
         self.assertIn("(10 days)", out.getvalue())
         self.assertIn("<R>", out.getvalue())
 
-    def whois_output(self, **found):
+    def whois_output(self, error=None, rdap=None, **found):
+        """do_whois with this WHOIS answer or error; rdap is {URL: answer or error}."""
         fields = dict.fromkeys(("registrar", "creation_date", "updated_date", "expiration_date",
                                 "status", "name_servers"))
         w = mock.Mock(**{**fields, **found})
+        self.asked = []
+
+        def rdap_json(url):
+            self.asked.append(url)
+            answer = (rdap or {}).get(url, OSError("RDAP is down"))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        dl.rdap_servers.cache_clear()
+        self.addCleanup(dl.rdap_servers.cache_clear)
+        fake = mock.Mock(whois=mock.Mock(side_effect=error, return_value=w),
+                         extract_domain=lambda d: d.removeprefix("www."))
         out = io.StringIO()
         with mock.patch.object(dl, "WHOIS_AVAILABLE", True), \
-             mock.patch.object(dl, "pywhois", mock.Mock(whois=lambda d: w), create=True), \
+             mock.patch.object(dl, "pywhois", fake, create=True), \
+             mock.patch.object(dl, "rdap_json", side_effect=rdap_json), \
              contextlib.redirect_stdout(out):
-            dl.do_whois("a.test")
+            dl.do_whois("www.a.test")
         return out.getvalue()
 
     def test_nameservers_in_one_text_are_told_apart(self):
@@ -1414,6 +1428,46 @@ class WhoisExpiryTests(unittest.TestCase):
         self.assertIn("No WHOIS data", out)
         self.assertNotIn("Registrar", out)
         self.assertIn("Registrar", self.whois_output(status="connect"))  # .de gives little more
+        self.assertEqual(self.asked, [])  # WHOIS answered, so RDAP is left alone
+
+    IANA = "https://data.iana.org/rdap/dns.json"
+    SERVERS = {"services": [[["other"], ["https://rdap.other/"]], [["test", "x"], ["https://rdap.nic.test/v1/"]]]}
+    DOMAIN = "https://rdap.nic.test/v1/domain/a.test"
+
+    def test_rdap_answers_when_whois_does_not(self):
+        from datetime import datetime, timedelta, timezone
+        expires = (datetime.now(timezone.utc) + timedelta(days=10, hours=1)).isoformat().replace("+00:00", "Z")
+
+        def entity(role, name):
+            return {"roles": [role], "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["fn", {}, "text", name]]]}
+        record = {"events": [{"eventAction": "registration", "eventDate": "1994-12-13T03:49:48Z"},
+                             {"eventAction": "last changed", "eventDate": "soon"},
+                             {"eventAction": "expiration", "eventDate": expires}],
+                  "status": ["active"],
+                  "nameservers": [{"ldhName": "NS1.A.TEST."}, {"ldhName": "ns2.a.test"}],
+                  "entities": [entity("registrant", "Owner"), entity("registrar", "Reg\x1b[2J Ltd")]}
+        for error in (None, ValueError("Whois command returned no output")):  # None: an empty record
+            out = self.whois_output(error, {self.IANA: self.SERVERS, self.DOMAIN: record})
+            self.assertEqual(self.asked, [self.IANA, self.DOMAIN])
+            for shown in ("from RDAP", "Ltd", "1994-12-13", "soon", "(10 days)", "active", "ns1.a.test", "ns2.a.test"):
+                self.assertIn(shown, out)
+            for hidden in ("Owner", "\x1b[2J", "a.test.", "failed", "No WHOIS data"):
+                self.assertNotIn(hidden, out)
+
+    def test_no_such_domain_is_told_apart_from_no_answer(self):
+        def http(code):
+            return dl.urllib.error.HTTPError(self.DOMAIN, code, "x", {}, None)
+        down = ValueError("no output")
+        self.assertIn("The registry has no record of a.test",
+                      self.whois_output(down, {self.IANA: self.SERVERS, self.DOMAIN: http(404)}))
+        # A missing list or a server error says nothing about the domain.
+        for rdap in ({self.IANA: http(404)}, {self.IANA: self.SERVERS, self.DOMAIN: http(500)}, {self.IANA: self.SERVERS}):
+            out = self.whois_output(down, rdap)
+            self.assertIn("WHOIS failed: no output; RDAP failed", out)
+            self.assertNotIn("no record", out)
+        out = self.whois_output(down, {self.IANA: {"services": []}})  # .de has no RDAP server
+        self.assertIn("WHOIS failed: no output", out)
+        self.assertNotIn("RDAP", out)
 
 
 class PropagationGeoTests(unittest.TestCase):

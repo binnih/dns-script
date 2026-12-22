@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 from functools import lru_cache
 from itertools import dropwhile, takewhile
+from types import SimpleNamespace
 from urllib.parse import urljoin, urlparse, quote
 import os
 import configparser
@@ -466,16 +467,85 @@ def private_nameservers(results):
 
 # ── WHOIS ─────────────────────────────────────────────────────────────────────
 
+def rdap_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "dns-lookup-tool/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+@lru_cache(maxsize=None)
+def rdap_servers():
+    """{TLD: base URL of its registry's RDAP server}, from IANA's list."""
+    services = rdap_json("https://data.iana.org/rdap/dns.json")["services"]
+    return {tld: urls[0] for tlds, urls in services for tld in tlds}
+
+
+class NotRegistered(Exception):
+    """The registry answered that it has no such domain."""
+
+
+def rdap_lookup(domain):
+    """Ask the registry over RDAP, the successor of WHOIS (RFC 9083).
+
+    Returns a record with python-whois's field names, or None when the TLD has
+    no RDAP server. Raises NotRegistered when the registry does not know domain.
+    """
+    server = rdap_servers().get(domain.rsplit(".", 1)[-1])
+    if not server:
+        return None
+    try:
+        found = rdap_json(f"{server.rstrip('/')}/domain/{quote(domain, safe='')}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise NotRegistered(domain)
+        raise
+    events = {e.get("eventAction"): e.get("eventDate") for e in found.get("events", [])}
+
+    def date(action):
+        try:
+            return datetime.fromisoformat(events.get(action))
+        except (TypeError, ValueError):
+            return events.get(action)
+
+    return SimpleNamespace(
+        registrar=next((field[3] for e in found.get("entities", []) if "registrar" in e.get("roles", [])
+                        for field in e.get("vcardArray", [None, []])[1] if field[0] == "fn"), None),
+        creation_date=date("registration"), updated_date=date("last changed"),
+        expiration_date=date("expiration"), status=found.get("status"),
+        name_servers=[n["ldhName"].rstrip(".") for n in found.get("nameservers", []) if n.get("ldhName")])
+
+
+def whois_record(domain):
+    """(record, None), or (None, why there is none). Asks RDAP when WHOIS gives no data."""
+    problem = "No WHOIS data — the registry has no WHOIS server, or it could not be reached"
+    try:
+        w = pywhois.whois(domain)
+        # python-whois can hand back a failed connection as an empty record.
+        if any((w.registrar, w.creation_date, w.updated_date, w.expiration_date, w.status, w.name_servers)):
+            return w, None
+    except Exception as e:
+        problem = f"WHOIS failed: {printable(e)}"
+    name = pywhois.extract_domain(domain)  # www.example.co.uk is registered as example.co.uk
+    try:
+        w = rdap_lookup(name)
+    except NotRegistered:
+        return None, f"The registry has no record of {name}"
+    except Exception as e:
+        return None, f"{problem}; RDAP failed: {printable(e)}"
+    if w:
+        print(f"  {C.DIM}WHOIS gave no data; this is from RDAP, its successor{C.RESET}")
+    return w, problem
+
+
 def do_whois(domain):
     print_section_header("WHOIS", C.MAGENTA)
     if not WHOIS_AVAILABLE:
         print(f"  {warn('python-whois not installed — run: pip3 install python-whois')}")
         return
     try:
-        w = pywhois.whois(domain)
-        if not any((w.registrar, w.creation_date, w.updated_date, w.expiration_date, w.status, w.name_servers)):
-            # python-whois can hand back a failed connection as an empty record.
-            print(f"  {warn('No WHOIS data — the registry has no WHOIS server, or it could not be reached')}")
+        w, problem = whois_record(domain)
+        if not w:
+            print(f"  {fail(problem)}")
             return
 
         def fmt_date(d):

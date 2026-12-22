@@ -26,6 +26,7 @@ CHECKS = [
     (["--compare", "example.com", "dns.google", "-r", "A", "SRV"],
      ["Differences in: A", "1 type(s) identical"], None),
     (["example.com", "-r", "A", "--whois"], ["Registrar", "Expires"], None),
+    (["nominet.uk", "-r", "A", "--whois"], ["Registrar", "dns1.nominetdns.uk"], None),
     (["example.com", "-r", "A", "--mail-audit"], ["hard fail", "p=reject"], None),
     (["example.com", "-r", "A", "--http"], ["final=200"], None),
     (["example.com", "-r", "A", "--ssl"], ["Certificate is trusted"], None),
