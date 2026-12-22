@@ -473,6 +473,10 @@ def do_whois(domain):
         return
     try:
         w = pywhois.whois(domain)
+        if not any((w.registrar, w.creation_date, w.updated_date, w.expiration_date, w.status, w.name_servers)):
+            # python-whois can hand back a failed connection as an empty record.
+            print(f"  {warn('No WHOIS data — the registry has no WHOIS server, or it could not be reached')}")
+            return
 
         def fmt_date(d):
             if d is None: return "—"
@@ -485,8 +489,9 @@ def do_whois(domain):
         expires     = fmt_date(w.expiration_date)
         status      = w.status or "—"
         nameservers = w.name_servers or []
-        if isinstance(nameservers, str):  # python-whois gives a lone value bare
-            nameservers = [nameservers]
+        if isinstance(nameservers, str):
+            # python-whois gives a lone value bare, and .eu's as one text: names, an empty line, DNSSEC keys.
+            nameservers = takewhile(str.strip, nameservers.splitlines())
 
         exp_color = C.GREEN
         try:
@@ -507,7 +512,7 @@ def do_whois(domain):
         statuses = status if isinstance(status, list) else [status]
         for s in statuses[:3]:
             print(f"  {C.DIM}Status      :{C.RESET}  {printable(s)}")
-        for ns in sorted(set(str(n).lower() for n in nameservers)):
+        for ns in sorted(set(str(n).strip().lower() for n in nameservers)):
             print(f"  {C.DIM}Nameserver  :{C.RESET}  {printable(ns)}")
     except Exception as e:
         print(f"  {fail(f'WHOIS failed: {printable(e)}')}")

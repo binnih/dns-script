@@ -1386,16 +1386,34 @@ class WhoisExpiryTests(unittest.TestCase):
         self.assertIn("(10 days)", out.getvalue())
         self.assertIn("<R>", out.getvalue())
 
-    def test_a_lone_nameserver_is_one_name(self):
-        w = mock.Mock(registrar="R", creation_date=None, updated_date=None,
-                      expiration_date=None, status=None, name_servers="NS1.A.TEST")
+    def whois_output(self, **found):
+        fields = dict.fromkeys(("registrar", "creation_date", "updated_date", "expiration_date",
+                                "status", "name_servers"))
+        w = mock.Mock(**{**fields, **found})
         out = io.StringIO()
         with mock.patch.object(dl, "WHOIS_AVAILABLE", True), \
              mock.patch.object(dl, "pywhois", mock.Mock(whois=lambda d: w), create=True), \
              contextlib.redirect_stdout(out):
             dl.do_whois("a.test")
-        self.assertEqual(out.getvalue().count("Nameserver"), 1)
-        self.assertIn("ns1.a.test", out.getvalue())
+        return out.getvalue()
+
+    def test_nameservers_in_one_text_are_told_apart(self):
+        out = self.whois_output(name_servers="NS1.A.TEST")
+        self.assertEqual(out.count("Nameserver"), 1)
+        self.assertIn("ns1.a.test", out)
+        # As .eu sends them.
+        with mock.patch.object(dl.C, "DIM", ""), mock.patch.object(dl.C, "RESET", ""):
+            out = self.whois_output(name_servers="ns2.a.test (192.0.2.2)\n        ns1.a.test (192.0.2.1)\n"
+                                                 "\n        Keys:\n        flags:KSK pubKey:AwEAAd")
+        self.assertEqual([l for l in out.splitlines() if "Nameserver" in l],
+                         ["  Nameserver  :  ns1.a.test (192.0.2.1)", "  Nameserver  :  ns2.a.test (192.0.2.2)"])
+        self.assertNotIn("KSK", out.upper())
+
+    def test_an_empty_record_is_not_shown_as_a_domain_without_data(self):
+        out = self.whois_output()
+        self.assertIn("No WHOIS data", out)
+        self.assertNotIn("Registrar", out)
+        self.assertIn("Registrar", self.whois_output(status="connect"))  # .de gives little more
 
 
 class PropagationGeoTests(unittest.TestCase):

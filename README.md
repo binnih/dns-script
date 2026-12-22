@@ -130,7 +130,7 @@ python3 dns_lookup.py example.com -r A MX TXT
 ## Feature details
 
 ### WHOIS (`--whois`)
-Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colour-coded: green (>90 days), yellow (<90), red (<30). Requires `python-whois`.
+Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colour-coded: green (>90 days), yellow (<90), red (<30). When no data comes back, it says so: some registries (`.dev`, for one) have no WHOIS server, and some networks block WHOIS. Requires `python-whois`.
 
 ### Mail audit (`--mail-audit`)
 **SPF** — detects `+all` / `~all` / `-all`, lists includes, warns if the lookup count, included records counted too, exceeds the RFC limit of 10, and flags an include whose target has no SPF record (receivers may then reject the whole record). A record with no `all` but a `redirect=` is complete, not broken (RFC 7208 §6.1) — `sap.com`, `web.de` and `gmx.net` all publish one — and is judged by the `all` of the record it points to.  
