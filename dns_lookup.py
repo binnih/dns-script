@@ -928,7 +928,7 @@ def check_dkim(domain, resolver, extra_selectors=None, quick=False, spf_txt=None
     try:
         futures = [ex.submit(_probe_dkim_selector, s, domain, resolver, stop)
                    for s in selectors]
-        for fut in as_completed(futures):
+        for fut in futures:  # in priority order, so every run gives the same result
             result = fut.result()
             if not result:
                 continue
@@ -1145,7 +1145,8 @@ def do_axfr(domain, resolver):
         for ip in ns_ips:
             where = ns if len(ns_ips) == 1 else f"{ns} [{ip}]"
             try:
-                z = dns.zone.from_xfr(dns.query.xfr(ip, domain, timeout=10))
+                # timeout is per message: without lifetime a slow server keeps this going for ever.
+                z = dns.zone.from_xfr(dns.query.xfr(ip, domain, timeout=10, lifetime=30))
             except (dns.exception.FormError, dns.query.TransferError, ConnectionResetError):
                 # The server answered and said no (Route 53 does it by resetting TCP).
                 refused += 1
@@ -3180,11 +3181,9 @@ def apply_config(args, cfg):
         # None means no --timeout was typed; main fills the default afterwards.
         if args.timeout is None and d.get("timeout"):
             try:
-                t = float(d.get("timeout"))
-                if t > 0:
-                    args.timeout = t
-            except ValueError:
-                pass
+                args.timeout = positive(float)(d.get("timeout"))
+            except (ValueError, argparse.ArgumentTypeError) as e:
+                print(f"{C.YELLOW}Config: timeout ignored: {e}{C.RESET}", file=sys.stderr)
 
         if not args.hide_empty and d.getboolean("hide_empty", fallback=False):
             args.hide_empty = True
@@ -3452,11 +3451,11 @@ def build_resolver(nameserver=None, timeout=5.0):
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def positive(cast):
-    """argparse type: a number above 0 (--watch 0 meant "off", -5 crashed)."""
+    """argparse type: a number above 0 (--watch 0 meant "off", -5 crashed, --timeout nan never ended)."""
     def check(text):
         value = cast(text)
-        if value <= 0:
-            raise argparse.ArgumentTypeError(f"must be greater than 0, got {text}")
+        if not 0 < value < float("inf"):
+            raise argparse.ArgumentTypeError(f"must be greater than 0 and finite, got {text}")
         return value
     return check
 

@@ -143,7 +143,7 @@ Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colo
 Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and checks the originating IP against the same blacklists as `--rbl` (IPv4 only; it says so when there is none). Useful when a client reports mail going to spam. Results are numbered and show which server they claim to come from: trust only those your own mail server added, normally the first, since a sender can forge the rest. Reading stops at the first empty line, where the mail body starts.
 
 ### Zone transfer (`--axfr`)
-Attempts AXFR against every IPv4 and IPv6 address of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped once. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe. That includes IPv6 addresses when this machine has no IPv6. A subdomain or an alias (CNAME) is not a zone of its own, so the check names the zone to test instead.
+Attempts AXFR against every IPv4 and IPv6 address of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped once. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe. That includes IPv6 addresses when this machine has no IPv6, and an address whose transfer is not finished after 30 seconds. A subdomain or an alias (CNAME) is not a zone of its own, so the check names the zone to test instead.
 
 ### Subdomain verification (`--verify-subdomains`)
 Needs a working zone transfer, so run it from a host your nameservers allow AXFR from. Or transfer the zone where that is allowed, save it, and verify from the file anywhere:
@@ -236,7 +236,7 @@ Re-queries every N seconds and prints only what changed — added values in gree
 Queries two domains and prints a side-by-side table for all record types. Identical values are green; values unique to one side are highlighted in red. A summary line lists which types differ, and which could not be compared because a lookup failed. The table auto-sizes to the terminal width.
 
 ### Config file (`--init-config`)
-Creates `~/.dns_lookup.conf` with commented defaults. Edit it to set a preferred resolver, default timeout, always-on checks, and extra RBL/subdomain lists. CLI flags always override config values.
+Creates `~/.dns_lookup.conf` with commented defaults. Edit it to set a preferred resolver, default timeout, always-on checks, and extra RBL/subdomain lists. CLI flags always override config values. A `timeout` that is not a number above 0 is ignored with a warning.
 
 ```ini
 [defaults]

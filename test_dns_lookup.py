@@ -395,6 +395,15 @@ class ApplyConfigTests(unittest.TestCase):
         dl.apply_config(a, self.cfg("[defaults]\ntimeout = 30\n"))
         self.assertEqual(a.timeout, 30.0)
 
+    def test_a_bad_config_timeout_is_named_and_the_rest_still_counts(self):
+        for bad in ("5 s", "0", "-3", "nan", "inf"):
+            a, err = self.args(whois=False), io.StringIO()
+            with contextlib.redirect_stderr(err):
+                dl.apply_config(a, self.cfg(f"[defaults]\ntimeout = {bad}\n[checks]\nalways_run = whois\n"))
+            self.assertIn("timeout ignored", err.getvalue(), bad)
+            self.assertIn(bad, err.getvalue())
+            self.assertEqual((a.timeout, a.whois), (None, True), bad)
+
     def test_extra_subdomains_reach_the_probe_list(self):
         before = list(dl.COMMON_SUBDOMAINS)
         try:
@@ -699,6 +708,23 @@ class DkimWildcardTests(unittest.TestCase):
         self.assertIsNone(wild)
         self.assertEqual(sorted(s for s, _, _ in found), ["s1", "s2"])
 
+    def test_results_come_in_the_order_asked_not_the_order_answered(self):
+        for quick, wanted in ((False, ["slow", "fast"]), (True, ["slow"])):
+            answered = threading.Event()
+
+            class R:
+                def resolve(inner, name, rtype):
+                    if name.startswith("slow."):
+                        answered.wait(5)
+                        time.sleep(0.05)
+                    elif name.startswith("fast."):
+                        answered.set()
+                    else:
+                        raise dl.dns.resolver.NXDOMAIN
+                    return [FakeTXT("v=DKIM1; p=" + name[:4])]
+            found = dl.check_dkim("a.test", R(), extra_selectors=["slow", "fast"], quick=quick)[0]
+            self.assertEqual([f[0] for f in found], wanted)
+
     def test_failed_wildcard_probe_does_not_merge(self):
         class R:
             def resolve(inner, name, rtype):
@@ -782,6 +808,15 @@ class AxfrVerdictTests(unittest.TestCase):
         out = self.run_axfr(dl.dns.exception.Timeout())
         self.assertNotIn("good", out)
         self.assertIn("Could not test 2 of 2", out)
+
+    def test_a_transfer_has_a_total_time_limit(self):
+        # timeout alone is per message, so a server that keeps sending never ended.
+        with mock.patch.object(dl, "resolve_ns", return_value=["ns1.test"]), \
+             mock.patch.object(dl, "resolve_ips", side_effect=ipv4_only(["192.0.2.1"])), \
+             mock.patch.object(dl.dns.query, "xfr", side_effect=ConnectionResetError()) as xfr, \
+             contextlib.redirect_stdout(io.StringIO()):
+            dl.do_axfr("example.test", None)
+        self.assertLessEqual(xfr.call_args.kwargs["lifetime"], 60)
 
     def test_refusals_are_reported_as_blocked(self):
         out = self.run_axfr(ConnectionResetError())
@@ -1431,7 +1466,8 @@ class PositiveArgTests(unittest.TestCase):
         self.assertIn("must be greater than 0", self.parse(["x.test", "--watch", "-5"]))
 
     def test_zero_timeout_is_rejected(self):
-        self.assertIn("must be greater than 0", self.parse(["x.test", "--timeout", "0"]))
+        for bad in ("0", "nan", "inf"):
+            self.assertIn("must be greater than 0", self.parse(["x.test", "--timeout", bad]))
 
     def test_positive_values_pass(self):
         a = dl.build_parser().parse_args(["x.test", "--watch", "30", "--timeout", "2.5"])
