@@ -20,12 +20,19 @@ jobs:
         include:
           - os: windows-latest
             python-version: "3.14"
+          # The oldest dnspython requirements.txt allows. 3.12 is not in the list
+          # above, so this is a run of its own and not a change to one of those.
+          - os: ubuntu-latest
+            python-version: "3.12"
+            dnspython: "2.1.0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements.txt
+      - if: matrix.dnspython
+        run: pip install dnspython==${{ matrix.dnspython }}
       - run: python -m unittest discover -v
       # Windows sends redirected output as cp1252, which cannot hold the box
       # characters. A failed lookup prints them too, so this needs no egress.

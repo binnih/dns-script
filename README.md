@@ -330,7 +330,7 @@ python3 -m unittest discover
 ```
 
 The tests run on every push and pull request by `.github/workflows/tests.yml`
-against Python 3.11, 3.13 and 3.14 on Linux, and 3.14 on Windows. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
+against Python 3.11, 3.13 and 3.14 on Linux, 3.14 on Windows, and 3.12 on Linux with dnspython 2.1.0, the oldest supported version. Covers the parsing and verdict logic — TXT joining, SPF/DMARC/DKIM
 parsing and the DMARC parent fallback, RBL responses, CDN ranges, AXFR and
 SSL verdicts, redirects, email headers, wildcard handling, watch diffs, the
 summary columns, config handling and IDN names. DNS and network calls are
