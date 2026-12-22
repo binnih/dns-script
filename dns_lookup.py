@@ -467,16 +467,16 @@ def private_nameservers(results):
 
 # ── WHOIS ─────────────────────────────────────────────────────────────────────
 
-def rdap_json(url):
+def get_json(url, timeout=10):
     req = urllib.request.Request(url, headers={"User-Agent": "dns-lookup-tool/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
 
 @lru_cache(maxsize=None)
 def rdap_servers():
     """{TLD: base URL of its registry's RDAP server}, from IANA's list."""
-    services = rdap_json("https://data.iana.org/rdap/dns.json")["services"]
+    services = get_json("https://data.iana.org/rdap/dns.json")["services"]
     return {tld: urls[0] for tlds, urls in services for tld in tlds}
 
 
@@ -494,7 +494,7 @@ def rdap_lookup(domain):
     if not server:
         return None
     try:
-        found = rdap_json(f"{server.rstrip('/')}/domain/{quote(domain, safe='')}")
+        found = get_json(f"{server.rstrip('/')}/domain/{quote(domain, safe='')}")
     except urllib.error.HTTPError as e:
         if e.code == 404:
             raise NotRegistered(domain)
@@ -1961,10 +1961,8 @@ def m365_realm(domain, timeout=8):
     answers = []
     for host in REALM_HOSTS:
         url = f"https://{host}/getuserrealm.srf?login=user@{quote(domain)}&json=1"
-        req = urllib.request.Request(url, headers={"User-Agent": "dns-lookup-tool/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                answer = json.load(r).get("NameSpaceType")
+            answer = get_json(url, timeout).get("NameSpaceType")
         except Exception:
             answer = None
         if answer in ("Managed", "Federated"):

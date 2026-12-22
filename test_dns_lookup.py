@@ -1393,7 +1393,7 @@ class WhoisExpiryTests(unittest.TestCase):
         w = mock.Mock(**{**fields, **found})
         self.asked = []
 
-        def rdap_json(url):
+        def get_json(url):
             self.asked.append(url)
             answer = (rdap or {}).get(url, OSError("RDAP is down"))
             if isinstance(answer, Exception):
@@ -1407,7 +1407,7 @@ class WhoisExpiryTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(dl, "WHOIS_AVAILABLE", True), \
              mock.patch.object(dl, "pywhois", fake, create=True), \
-             mock.patch.object(dl, "rdap_json", side_effect=rdap_json), \
+             mock.patch.object(dl, "get_json", side_effect=get_json), \
              contextlib.redirect_stdout(out):
             dl.do_whois(domain)
         return out.getvalue()
