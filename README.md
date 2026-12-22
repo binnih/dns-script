@@ -140,7 +140,7 @@ Registrar, created/updated/expiry dates, domain status, nameservers. Expiry colo
 **Deliverability score** — combined 0–3 rating (Poor / Weak / Fair / Good). When a lookup failed it says "incomplete" instead of giving a score.
 
 ### Email header analyser (`--mail-headers`)
-Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and does a quick RBL check on the originating IP (IPv4 only; it says so when there is none). Useful when a client reports mail going to spam.
+Paste raw email headers from stdin. Parses `Authentication-Results` for SPF/DKIM/DMARC pass/fail, lists every received hop, extracts key headers (From, Return-Path, X-Originating-IP, etc.), and checks the originating IP against the same blacklists as `--rbl` (IPv4 only; it says so when there is none). Useful when a client reports mail going to spam. Results are numbered and show which server they claim to come from: trust only those your own mail server added, normally the first, since a sender can forge the rest. Reading stops at the first empty line, where the mail body starts.
 
 ### Zone transfer (`--axfr`)
 Attempts AXFR against every IPv4 and IPv6 address of every NS — an open second address of a multi-homed nameserver is just as open. A successful transfer is shown with a question (is this host meant to be allowed?), since it is expected from a host on the nameserver's allow list, and the returned records are dumped once. Refused = pass; a nameserver with one address that never answered is reported as untested, not as safe. That includes IPv6 addresses when this machine has no IPv6. A subdomain or an alias (CNAME) is not a zone of its own, so the check names the zone to test instead.
@@ -157,7 +157,7 @@ python3 dns_lookup.py example.com --zone-file example.com.txt
 
 | Verdict | Meaning |
 |---|---|
-| `DANGLING` | CNAME target outside the zone does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
+| `DANGLING` | The CNAME, or the last one in a chain of them, leads to a name outside the zone that does not exist, or shows a provider's "unclaimed" page (S3, GitHub Pages, Heroku, Shopify, Fastly). **Subdomain takeover risk.** |
 | `UNVERIFIED` | Answers on HTTP/HTTPS but nothing ties it to the domain owner, or its address lookup failed (the detail says so; run it again) |
 | `INTERNAL` | Points to a non-public IP (private, loopback, CGNAT…) — leaks internal addressing. Not probed directly, though the web check uses the system resolver and follows redirects, so split-horizon DNS can still reach internal hosts. |
 | `DEAD` | No address, a CNAME to a missing name in the zone itself (nobody else can create it), or nothing accepts a connection on 80/443 or the name's own service ports |
@@ -354,10 +354,10 @@ every push to `main`, apart from the tests, since an outage elsewhere can fail i
 - `--resolver` accepts both IPs and hostnames (e.g. `ns1-37.azure-dns.com`).
 - A lookup that fails (timeout, SERVFAIL) is reported as failed, never as a missing record.
 - An alias (CNAME) whose target is gone is shown as such, not as a domain that does not exist.
-- URLs, email addresses, names with a port and names with `ß` are skipped with a warning: give `example.com`, and the `xn--` form for `ß`. The `-f` file must be UTF-8.
+- URLs, IP addresses, email addresses, names with a port and names with `ß` are skipped with a warning: give `example.com`, and the `xn--` form for `ß`. The `-f` file must be UTF-8.
 - Warnings about skipped names and types go to stderr, so `--json` output stays valid JSON.
 - Control characters in records, certificates, WHOIS and mail headers are shown as `�`, so they cannot alter the terminal.
 - `--mail-headers` reads from stdin — pipe a UTF-8 file or paste interactively.
 - `--cert-chain` uses the `openssl` CLI if installed, otherwise falls back to the Python `ssl` module.
 - `--compare` and `--mail-headers` do not require a domain argument.
-- `--watch` and `--compare` show DNS records only; a note on stderr names what they skip: checks, `--json` and, for `--compare`, any other domains. `--watch`, `--compare` and `--mail-headers` cannot be combined.
+- `--watch` and `--compare` show DNS records only; a note on stderr names what they skip: checks, `--json` and, for `--compare`, any other domains. `--watch`, `--compare` and `--mail-headers` cannot be combined, and `--mail-headers` does not take `--json`.

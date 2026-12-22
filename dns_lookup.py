@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 from functools import lru_cache
+from itertools import dropwhile, takewhile
 from urllib.parse import urljoin, urlparse, quote
 import os
 import configparser
@@ -484,6 +485,8 @@ def do_whois(domain):
         expires     = fmt_date(w.expiration_date)
         status      = w.status or "—"
         nameservers = w.name_servers or []
+        if isinstance(nameservers, str):  # python-whois gives a lone value bare
+            nameservers = [nameservers]
 
         exp_color = C.GREEN
         try:
@@ -1251,11 +1254,11 @@ def status_color(code):
     return C.WHITE
 
 
-def do_http_check(domain):
+def do_http_check(domain, timeout=8):
     print_section_header("HTTP / HTTPS", C.MAGENTA)
     for scheme in ("https", "http"):
         url = f"{scheme}://{domain}"
-        final, code, chain, err = http_check_one(url)
+        final, code, chain, err = http_check_one(url, timeout)
 
         if err and not chain:
             print(f"  {fail(f'{scheme.upper()}  {err}')}")
@@ -1587,7 +1590,8 @@ def do_mx_ports(domain, resolver):
     host_ip = {}
     for _, host in mx_hosts:
         try:
-            host_ip[host] = (resolve_ips(host, resolver) or [None])[0] if host else None
+            host_ip[host] = (resolve_ips(host, resolver) or resolve_ips(host, resolver, "AAAA")
+                             or [None])[0] if host else None
         except Exception:
             host_ip[host] = None  # reported below as "could not resolve"
     # All hosts and ports at once: filtered ports each wait out the full timeout.
@@ -1718,7 +1722,7 @@ TAKEOVER_SIGNATURES = [
 SERVICE_PORTS = {
     "ftp": [21], "sftp": [22], "ssh": [22], "git": [22],
     "mail": [25, 587, 465, 993], "email": [25, 587, 465, 993], "smtp": [25, 587, 465], "mx": [25],
-    "imap": [143, 993], "pop": [110, 995], "pop3": [110, 995],
+    "imap": [143, 993], "pop": [110, 995],
     "ns": [53], "dns": [53], "ldap": [389, 636], "ldaps": [636],
     "rdp": [3389], "remote": [3389], "vpn": [1194, 1723],
     "mysql": [3306], "db": [3306, 5432], "postgres": [5432], "sql": [1433],
@@ -1960,17 +1964,26 @@ def verify_host(fqdn, records, apex, resolver, timeout=8):
 def judge_host(fqdn, records, apex, resolver, timeout=8):
     domain = apex["domain"]
     cnames = records.get("CNAME", [])
-    ips, nxdomain, error = [], False, None
+    ips, nxdomain, error, end = [], False, None, fqdn
     for rtype in ("A", "AAAA"):
         try:
-            ips += [str(r) for r in resolver.resolve(fqdn, rtype)]
-        except dns.resolver.NXDOMAIN:
+            answers = resolver.resolve(fqdn, rtype)
+            ips += [str(r) for r in answers]
+            end = answers.canonical_name
+        except dns.resolver.NXDOMAIN as e:
             nxdomain = True
+            end = e.canonical_name
             break
         except dns.resolver.NoAnswer:
             pass
         except Exception as e:
             error = e
+
+    # An alias can lead to another alias: who can claim the name depends on the last one.
+    end = str(end).rstrip(".").lower()
+    if end == fqdn and cnames:
+        end = cnames[0]  # live DNS no longer shows the alias the zone file has
+    path = " → ".join(dict.fromkeys(cnames[:1] + [end]))
 
     # The domain this name serves: eu.example.com for autodiscover.eu.example.com.
     # It can be set up in Microsoft 365 or a mail client without the apex.
@@ -1982,10 +1995,10 @@ def judge_host(fqdn, records, apex, resolver, timeout=8):
         if m365:
             # The target is in Microsoft's own zone, so nobody else can claim it.
             return "DEAD", f"{m365[1]} CNAME → {cnames[0]}, which Microsoft no longer serves; remove the record"
-        if under(cnames[0], domain):
+        if under(end, domain):
             # Only the zone's owner can create the missing name, so no takeover.
-            return "DEAD", f"CNAME → {cnames[0]} does not exist in this zone; remove or fix the record"
-        return "DANGLING", f"CNAME → {cnames[0]} does not resolve (takeover risk)"
+            return "DEAD", f"CNAME → {path} does not exist in this zone; remove or fix the record"
+        return "DANGLING", f"CNAME → {path} does not resolve (takeover risk)"
     if not ips and error:
         # Not DEAD: a timeout must not get a live record deleted.
         return "UNVERIFIED", f"address lookup failed, try again: {error}"
@@ -2008,22 +2021,24 @@ def judge_host(fqdn, records, apex, resolver, timeout=8):
                                   "Microsoft 365 tenant (stale record?)")
         # None: Microsoft could not be asked, so judge it like any other name.
 
-    final, code, chain, _ = http_check_one(f"https://{fqdn}", timeout)
-    https_code = code
-    if code is None:
-        final, code, chain, _ = http_check_one(f"http://{fqdn}", timeout)
+    for scheme in ("https", "http"):
+        final, code, chain, _ = http_check_one(f"{scheme}://{fqdn}", timeout)
+        if code is None and chain:
+            code = chain[-1][1]  # the name answered; only the page it redirects to did not
+        if code is not None:
+            break
 
     sig = next((text for pat, text in TAKEOVER_SIGNATURES
-                for c in cnames if re.search(pat, c, re.IGNORECASE)), None)
+                for c in cnames + [end] if re.search(pat, c, re.IGNORECASE)), None)
     # Both schemes: over HTTPS some providers fail the TLS name check first
     # (Fastly answers 421) and only the HTTP page carries the fingerprint.
     if sig and code is not None and any(
             re.search(sig, fetch_body(f"{s}://{fqdn}", timeout), re.IGNORECASE)
             for s in ("https", "http")):
-        return "DANGLING", f"CNAME → {cnames[0]} shows the provider's unclaimed page (takeover risk)"
+        return "DANGLING", f"CNAME → {path} shows the provider's unclaimed page (takeover risk)"
 
     owned = []
-    if https_code is not None:  # no HTTPS answer: skip waiting out a second timeout
+    if code is not None and scheme == "https":  # no HTTPS answer: skip waiting out a second timeout
         try:
             # verify=True checks the chain and the name, so success means a CA
             # saw someone prove control of this exact name.
@@ -2321,14 +2336,15 @@ def unfold_headers(raw):
 
     A header can span several lines; every line after the first starts with a
     space or tab. Hosts and IPs often sit on those continuation lines, so
-    parsing line by line misses them.
+    parsing line by line misses them. The first empty line ends the headers:
+    what follows is the mail body, where a sender can write anything.
     """
-    raw_lines = raw.splitlines()
+    raw_lines = list(dropwhile(lambda l: not l.strip(), raw.splitlines()))
     # A terminal can turn each pasted CRLF into two line breaks.
     if not any(l.strip() for l in raw_lines[1::2]):
         raw_lines = raw_lines[::2]
     lines = []
-    for line in raw_lines:
+    for line in takewhile(bool, raw_lines):
         if line[:1] in (" ", "\t") and lines:
             lines[-1] += " " + line.strip()
         else:
@@ -2374,7 +2390,11 @@ def do_mail_headers(raw_headers=None, resolver=None):
 
     if auth_blocks:
         print(f"\n  {C.BOLD}Authentication-Results{C.RESET}")
-        for block in auth_blocks:
+        print(f"  {C.DIM}  Trust only those your own mail server added, normally no. 1: a sender can forge the rest{C.RESET}")
+        for n, block in enumerate(auth_blocks, 1):
+            # Microsoft 365 leaves the server name out and starts with the results.
+            server = re.match(r"[^:]*:\s*([^\s;=]+)\s*(?:\d+\s*)?;", block)
+            print(f"  {C.DIM}  {n}.  {'says it is from ' + server.group(1) if server else 'names no server'}{C.RESET}")
             # SPF
             spf = re.search(r"\bspf=(\w+)", block, re.IGNORECASE)
             if spf:
@@ -2446,16 +2466,16 @@ def do_mail_headers(raw_headers=None, resolver=None):
         None
     ) or next(
         (ip for l in lines if re.match(r"^Received:", l, re.IGNORECASE)
-         for ip in re.findall(r"\[" + IP4_RE + r"\]", l) if is_public(ip)),
+         # Microsoft 365 writes (1.2.3.4). After "by" comes the server that took the mail.
+         for ip in re.findall(r"[\[(]" + IP4_RE + r"[\])]",
+                              re.split(r"[\s:]by\s", l, flags=re.IGNORECASE)[0]) if is_public(ip)),
         None
     )
 
     if orig_ip:
         print(f"\n  {C.BOLD}Originating IP: {orig_ip}{C.RESET}")
         rev = reverse_ip(orig_ip)
-        # Quick RBL check on originating IP
-        quick_rbls = ["zen.spamhaus.org", "bl.spamcop.net", "b.barracudacentral.org"]
-        results = [rbl_check_one(rev, rbl, resolver) for rbl in quick_rbls]
+        results = [rbl_check_one(rev, rbl, resolver) for rbl in RBL_LISTS]
         listed = [rbl for rbl, hit, _ in results if hit]
         if listed:
             for rbl in listed:
@@ -2466,7 +2486,7 @@ def do_mail_headers(raw_headers=None, resolver=None):
             refused = ", ".join(rbl for rbl, _, err in results if err)
             print(f"  {warn(f'Originating IP not listed where checked, but no answer from {refused}')}")
         else:
-            print(f"  {ok('Originating IP clean on quick RBL check')}")
+            print(f"  {ok(f'Originating IP clean on all {len(results)} blacklists')}")
     else:
         print(f"\n  {info('No public IPv4 sender address in the headers — blacklists not checked')}")
 
@@ -2533,8 +2553,8 @@ def print_summary_table(summary_rows):
         http_color  = (C.RED    if http_st[0] in "45" or http_st in ("—","ERR")
                        else C.YELLOW if http_st.startswith("3") else C.GREEN)
         dmarc_base  = dmarc.rstrip("*")
-        dmarc_color = (C.RED    if dmarc_base in ("none","missing","invalid","found","—")
-                       else C.YELLOW if dmarc_base in ("quarantine", "ERR") else C.GREEN)
+        dmarc_color = (C.GREEN if dmarc_base == "reject"
+                       else C.YELLOW if dmarc_base in ("quarantine", "ERR") else C.RED)
         dkim_color  = (C.YELLOW if dkim in ("?", "—", "unguessed")
                        else C.RED if dkim in ("revoked", "malformed", "cname-err") else C.GREEN)
         rbl_color   = (C.GREEN if rbl == "clean"
@@ -3412,7 +3432,7 @@ def to_json(all_results):
 # ── Resolver builder ──────────────────────────────────────────────────────────
 
 def build_resolver(nameserver=None, timeout=5.0):
-    r = dns.resolver.Resolver()
+    r = dns.resolver.Resolver(configure=not nameserver)  # no system settings needed then
     r.lifetime = timeout
     if nameserver:
         try:
@@ -3538,12 +3558,12 @@ def to_ascii_domain(name):
     """Lowercase, drop the trailing dot, and turn í/ð/þ names into punycode
     (ísland.is → xn--sland-ysa.is), which HTTP, TLS and certificates expect.
     Returns None for a name that cannot be encoded (empty label, too long),
-    for a URL, email address, name with a port or list of names, and for the
+    for a URL, IP address, email address, name with a port or list of names, and for the
     letters Python's 2003 rules turn into another domain's name (straße.de →
     strasse.de): ß, final sigma and the two zero-width joiners.
     """
     name = name.strip().lower().rstrip(".")
-    if re.search(r"[\s/:@,?ß\u03c2\u200c\u200d]", name):
+    if re.search(r"[\s/:@,?ß\u03c2\u200c\u200d]|^[\d.]+$", name):
         return None
     try:
         return name.encode("idna").decode("ascii")
@@ -3618,6 +3638,10 @@ def main():
         create_default_config()
         sys.exit(0)
 
+    if args.json and args.mail_headers:
+        print("Error: --json does not work with --mail-headers", file=sys.stderr)
+        sys.exit(1)
+
     # Before Tee replaces stdout: --output still colours the screen copy.
     if args.no_color or os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         no_color()
@@ -3639,7 +3663,7 @@ def main():
         # so the warning named no name and read like a bug in the tool.
         shown = ', '.join(repr(d) for d in bad)
         print(f"{C.YELLOW}Warning: invalid domain names skipped: {shown}{C.RESET}\n"
-              "Give a plain name like example.com, not a URL or email address; write names with ß in their xn-- form.",
+              "Give a plain name like example.com, not a URL, IP or email address; write names with ß in their xn-- form.",
               file=sys.stderr)
     # dict.fromkeys drops repeats (after lowercasing) and keeps the order.
     domains = list(dict.fromkeys(a for a in map(to_ascii_domain, domains) if a))
@@ -3756,7 +3780,7 @@ def main():
                     zone = live
             if checks["verify_subdomains"]:
                 do_verify_subdomains(domain, zone, resolver, timeout=args.timeout)
-            if checks["http"]:        do_http_check(domain)
+            if checks["http"]:        do_http_check(domain, timeout=args.timeout)
             if checks["ssl"]:         do_ssl_check(domain, timeout=args.timeout)
             if checks["rbl"]:         do_rbl_check(domain, resolver)
             if checks["cdn"]:         do_cdn_detect(domain, resolver)
