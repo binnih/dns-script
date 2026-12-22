@@ -526,10 +526,13 @@ def whois_record(domain):
     except Exception as e:
         problem = f"WHOIS failed: {printable(e)}"
     name = pywhois.extract_domain(domain)  # www.example.co.uk is registered as example.co.uk
+    if "." not in name:  # python-whois does not know this TLD: a new one, or any in punycode
+        name = ".".join(domain.split(".")[-2:])
     try:
         w = rdap_lookup(name)
     except NotRegistered:
-        return None, f"The registry has no record of {name}"
+        # ox.ac.uk and www.nhs.uk get this too, and both work.
+        return None, f"RDAP has no record of {name}: not registered, a subdomain, or run by another registry"
     except Exception as e:
         return None, f"{problem}; RDAP failed: {printable(e)}"
     if w:
