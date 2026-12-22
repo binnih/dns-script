@@ -1386,7 +1386,7 @@ class WhoisExpiryTests(unittest.TestCase):
         self.assertIn("(10 days)", out.getvalue())
         self.assertIn("<R>", out.getvalue())
 
-    def whois_output(self, error=None, rdap=None, **found):
+    def whois_output(self, error=None, rdap=None, domain="www.a.test", **found):
         """do_whois with this WHOIS answer or error; rdap is {URL: answer or error}."""
         fields = dict.fromkeys(("registrar", "creation_date", "updated_date", "expiration_date",
                                 "status", "name_servers"))
@@ -1402,13 +1402,14 @@ class WhoisExpiryTests(unittest.TestCase):
         dl.rdap_servers.cache_clear()
         self.addCleanup(dl.rdap_servers.cache_clear)
         fake = mock.Mock(whois=mock.Mock(side_effect=error, return_value=w),
-                         extract_domain=lambda d: d.removeprefix("www."))
+                         # Like the real one, gives only the TLD when it does not know it.
+                         extract_domain=lambda d: d.removeprefix("www.") if d.endswith(".test") else d.split(".")[-1])
         out = io.StringIO()
         with mock.patch.object(dl, "WHOIS_AVAILABLE", True), \
              mock.patch.object(dl, "pywhois", fake, create=True), \
              mock.patch.object(dl, "rdap_json", side_effect=rdap_json), \
              contextlib.redirect_stdout(out):
-            dl.do_whois("www.a.test")
+            dl.do_whois(domain)
         return out.getvalue()
 
     def test_nameservers_in_one_text_are_told_apart(self):
@@ -1454,12 +1455,18 @@ class WhoisExpiryTests(unittest.TestCase):
             for hidden in ("Owner", "\x1b[2J", "a.test.", "failed", "No WHOIS data"):
                 self.assertNotIn(hidden, out)
 
+    def test_rdap_is_asked_for_the_domain_when_python_whois_does_not_know_the_tld(self):
+        for domain in ("a.x", "www.a.x"):
+            self.whois_output(ValueError("no output"), {self.IANA: self.SERVERS}, domain=domain)
+            self.assertEqual(self.asked, [self.IANA, "https://rdap.nic.test/v1/domain/a.x"])
+
     def test_no_such_domain_is_told_apart_from_no_answer(self):
         def http(code):
             return dl.urllib.error.HTTPError(self.DOMAIN, code, "x", {}, None)
         down = ValueError("no output")
-        self.assertIn("The registry has no record of a.test",
-                      self.whois_output(down, {self.IANA: self.SERVERS, self.DOMAIN: http(404)}))
+        out = self.whois_output(down, {self.IANA: self.SERVERS, self.DOMAIN: http(404)})
+        self.assertIn("RDAP has no record of a.test", out)
+        self.assertIn("another registry", out)  # ox.ac.uk gets a 404 and is registered
         # A missing list or a server error says nothing about the domain.
         for rdap in ({self.IANA: http(404)}, {self.IANA: self.SERVERS, self.DOMAIN: http(500)}, {self.IANA: self.SERVERS}):
             out = self.whois_output(down, rdap)
